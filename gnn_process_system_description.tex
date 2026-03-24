@@ -1,0 +1,532 @@
+% System description: Graph Neural Network (GNN) creation and integration
+% Paste into a larger report with \input{gnn_process_system_description}
+% or copy the environments below into your document preamble/sections.
+% Expects macros such as \codefile{...} and \codesnip{...} from the main thesis preamble.
+
+\section{Problem: Fast Thermal Evolution for Control and Optimization}
+\label{sec:gnn-problem}
+
+The full-order district-heating simulator resolves temperatures along every pipe with a spatially refined control-volume grid whose length varies with pipe geometry and the maximum axial spacing \codesnip{delta\_x\_max}. Advancing that state with an implicit upwind scheme (\codesnip{ImplicitUpwind2}) is accurate but expensive when many fine thermal steps are nested inside coarse hydraulic updates or inside repeated model predictive control (MPC) evaluations. A practical need arises for a surrogate that advances pipe-resolved thermal profiles in a fixed, small feature space while remaining compatible with the existing hydraulic loop, boundary handling, and post-processing (for example pipe heat-loss reporting used in costs and constraints).
+
+\section{Solution: Hybrid Physics-Informed Graph Neural Network}
+\label{sec:gnn-solution}
+
+The project adopts a hybrid surrogate implemented as \codesnip{DHN\_GNN} in \codefile{gnn\_model.py}. Instead of learning the next temperature profile from raw inputs alone, the model decomposes the step into two parts. First, a differentiable \emph{physics advection layer} applies an explicit upwind sweep along a fixed ten-point normalized axial discretization of each pipe, producing a baseline advected profile and an associated physics residual. Second, a message-passing graph neural network (interaction-network layers on the pipe network topology) predicts a \emph{correction residual} that captures effects the advection-only backbone omits, such as heat loss and other mismatches with the high-fidelity data. The quantity trained and applied at inference is the total residual
+\begin{equation}
+  R_{\mathrm{total}} \;=\; R_{\mathrm{physics}} + R_{\mathrm{correction}},
+  \qquad
+  R_{\mathrm{physics}} = T_{\mathrm{advect}} - T^{n},
+\end{equation}
+so the advanced profile in the fixed ten-point representation is $T^{n+1} \approx T^{n} + R_{\mathrm{total}}$. Graph structure (sources, targets per pipe) matches \emph{StaticData}; node features encode supply, return, or junction role; edge features bundle hydraulics-related scalars and the ten-point temperature profile; global features supply time and boundary temperatures. After training, weights are stored in \codefile{gnn\_dhn\_model.pth} and loaded at runtime by \codefile{GNNIntegration.py} for use inside \codesnip{DynamicTemperature} when \codesnip{TemperatureDynamicMode} is \texttt{'GNN'}.
+
+\subsection{How the physics layer helps}
+\label{sec:gnn-physics-layer-benefits}
+
+The \codesnip{PhysicsAdvectionLayer} is not merely a preprocessing step: it changes \emph{what} the GNN must learn and \emph{how stably} the combined model behaves in training and in closed-loop simulation.
+
+\textbf{Residual learning and reduced burden on the GNN.} Supervision supplies the finite-difference change of the ten-point profile over a time horizon matched to \texttt{TARGET\_DT}, denoted $\bm{\Delta T}^{\star}$ (Section~\ref{sec:gnn-training}). The network output is $\bm{R}_{\mathrm{phys}} + \bm{R}_{\mathrm{corr}}$, with $\bm{R}_{\mathrm{phys}} = T_{\mathrm{advect}} - T^{n}$ from the explicit sweep and $\bm{R}_{\mathrm{corr}}$ from the interaction stack. Minimizing mean squared error,
+\begin{equation}
+  \mathcal{L} \;=\; \bigl\| \bm{R}_{\mathrm{phys}} + \bm{R}_{\mathrm{corr}}(\cdot;\bm{\theta}) - \bm{\Delta T}^{\star} \bigr\|^{2},
+\end{equation}
+is equivalent to asking $\bm{R}_{\mathrm{corr}}(\cdot;\bm{\theta})$ to approximate the \emph{complement} $\bm{\Delta T}^{\star} - \bm{R}_{\mathrm{phys}}$. When advection carries most of the amplitude of $\bm{\Delta T}^{\star}$, that complement is smaller in norm and often smoother in space along the pipe than the full jump. Function approximation with MLPs then operates in a more benign regime: the GNN focuses on heat loss, model mismatch, and cross-pipe effects instead of re-learning the primary wave-like transport already encoded in $\bm{R}_{\mathrm{phys}}$.
+
+\textbf{Hard-coded transport structure.} The layer implements a fixed upwind stencil with direction tied to the sign of the pipe velocity and uses pipe length to set $\Delta x$ on the ten-point grid. Those choices embed a discrete analogue of ``information moves downstream at speed $|v|$'' without relying on the GNN to infer orientation or grid spacing from correlations alone. Outside the training distribution (new flow reversals still encoded correctly in $v$, different $\Delta t$ at inference), the backbone still applies a physically meaningful transport operator, which anchors predictions when the learned correction is small or when skip-step caching temporarily freezes $\bm{R}_{\mathrm{corr}}$.
+
+\textbf{Training dynamics.} The physics layer has \emph{no} trainable parameters: only $\bm{\theta}$ is updated. Gradients of $\mathcal{L}$ with respect to $\bm{\theta}$ flow through $\bm{R}_{\mathrm{corr}}$; $\bm{R}_{\mathrm{phys}}$ acts as a state-dependent offset in the loss. Thus optimization explicitly drives the GNN toward the residual left over after advection, rather than toward an unconstrained map that could trade off errors between transport and losses in arbitrary ways.
+
+\textbf{Inference: skip-step and computational cost.} At runtime, $\bm{R}_{\mathrm{phys}}$ is cheap to evaluate and is recomputed whenever velocities, $\Delta t$, or the current profile change. The expensive message-passing stack can be run less often, reusing a cached $\bm{R}_{\mathrm{corr}}$ while still refreshing advection (Section~\ref{sec:gnn-integration}). That schedule is justified precisely because advection varies quickly with $v$ and $\Delta t$, whereas the correction summarizes slower physics and network-wide adjustments. Without an analytical $\bm{R}_{\mathrm{phys}}$, there would be no similarly principled split between ``every step'' and ``occasional'' computation.
+
+\textbf{Coupling to the rest of the FOM.} The hybrid output is still a temperature increment added to the current profile before interpolation back to FOM control volumes. Nodal mixing and boundary routines therefore see profiles whose large-scale axial structure has been shaped by the same class of upwind logic used in the data-generating integrator, with the GNN supplying a learned offset---a useful middle ground between a full implicit solve and a purely black-box time stepper.
+
+\subsection{Why a GNN alone is not sufficient}
+\label{sec:gnn-not-alone}
+
+A graph neural network is a flexible function approximator on the pipe--junction graph, but using \emph{only} a GNN to replace the thermal integrator---or, more ambitiously, the whole plant model---would be weak for several reinforcing reasons.
+
+\textbf{Dominant physics and data efficiency.} Bulk thermal transport along each pipe is governed by advection tied to the known velocity field and timestep; that mechanism is strong, highly structured, and largely \emph{linear in the sense of a fixed stencil} once upwinding and $\Delta t$ are fixed. Asking a message-passing network to infer the \emph{entire} axial update from data means it must implicitly rediscover upwind bias, effective Courant scaling, and sharp front motion in addition to weaker effects such as heat loss and numerical diffusion. That raises sample complexity and network size: small errors in the learned advection accumulate when the model is applied autoregressively over many fine steps (as in MPC inner loops), whereas anchoring advection in an explicit layer leaves the GNN free to fit a smaller residual.
+
+\textbf{No built-in conservation or PDE structure.} Standard GNN layers do not enforce hyperbolic conservation-form constraints, positivity of temperatures, or a specific discrete maximum principle. A pure neural map from $(\text{state},\text{inputs})$ to next state can violate such structure outside the training distribution. Embedding a known discrete advection operator guarantees that the largest signal---transport along the pipe---respects the same directional sweep logic every time, and the learned part only adjusts that baseline.
+
+\textbf{Scope of this surrogate.} Even in \texttt{'GNN'} mode, the full-order framework still solves hydraulics (mass balance, nonlinear friction, pumps, pressures) in \codesnip{timestepDynamicHydraulic}; the GNN does not replace the Newton--Raphson loop or the coupling of flow to temperature via \codesnip{W} and water properties. A ``GNN-only'' simulator would need to learn or replace that entire loop as well---a different and far harder identification problem. Here the GNN is deliberately scoped to the pipe-resolved \emph{thermal} advance where the bottleneck lies.
+
+\textbf{Runtime and the skip-step idea.} The hybrid split separates a cheap, analytical advection residual from a slower graph stack that produces $\bm{R}_{\mathrm{corr}}$. Inference can reuse a cached $\bm{R}_{\mathrm{corr}}$ for several substeps while refreshing $\bm{R}_{\mathrm{physics}}$ every time. If the full update were purely neural, that separation would disappear: there would be no obvious ``fast part'' to evaluate every step and no principled cache of a slowly varying correction.
+
+\textbf{Downstream consistency.} After the neural step, the code still derives nodal temperatures (\codesnip{calcT}), applies plant and consumer boundaries (\codesnip{setTValues}), and recomputes pipe losses with physical correlations where available. Those stages assume a physically plausible pipe field; a black-box GNN-only update offers weaker guarantees that means, losses, and constraints remain aligned with engineering formulas used elsewhere in the project.
+
+In short, the GNN is valuable for \emph{sparse coupling} and \emph{learned corrections}, not as a drop-in substitute for all physics and solvers. The following sections define what a GNN is in general, then how this project instantiates it inside a hybrid, FOM-embedded workflow.
+
+\section{Graph Neural Networks: What They Are and How They Work}
+\label{sec:gnn-primer}
+
+\subsection{Graphs as structured learning problems}
+A \emph{graph neural network} (GNN) is a family of models designed to process data that naturally form a \emph{graph}: a set of \textbf{vertices} (nodes) connected by \textbf{edges}. Each node may carry a feature vector (for example a label or measured quantity), and each edge may carry its own attributes (for example length, diameter, or a discretized field along a pipe). The connectivity pattern is arbitrary---unlike an image grid for a convolutional network or a single time sequence for a recurrent network---so the model must respect the sparse pattern of interactions encoded by the graph.
+
+Formally, one considers a directed or undirected graph $\mathcal{G}=(\mathcal{V},\mathcal{E})$ with $|\mathcal{V}|=N$ nodes and edges $(j\!\to\! i)\in\mathcal{E}$. Node $i$ has features $\mathbf{x}_i\in\mathbb{R}^{d_x}$ and edge $(j\!\to\! i)$ may have features $\mathbf{e}_{j\to i}\in\mathbb{R}^{d_e}$. A GNN maps these inputs to outputs \emph{per node}, \emph{per edge}, or \emph{graph-level} (a single vector summarizing the whole network), using learnable functions that share weights across all nodes and edges of the same type. An important inductive bias is \emph{permutation equivariance} (or invariance for graph-level readouts): if node indices are permuted consistently, the computed node representations permute in the same way---the model does not depend on an arbitrary numbering of junctions.
+
+\subsection{Message passing: the core mechanism}
+Most practical GNNs implement one or more \emph{message-passing} layers. The idea is intuitive: at each layer, every node exchanges information with its neighbors along edges, updates its hidden state, and optionally updates edge states. One generic layer (sometimes called an MPNN step) can be written as follows. Let $\mathbf{h}_i^{(\ell)}$ denote the hidden state of node $i$ at layer $\ell$.
+
+\textbf{1. Messages.} For each edge $(j\!\to\! i)$, a message is computed from the sender $j$, the receiver $i$, and the edge features:
+\begin{equation}
+  \mathbf{m}_{j\to i}^{(\ell)} \;=\; \phi_{\mathrm{msg}}\!\left(\mathbf{h}_j^{(\ell)},\,\mathbf{h}_i^{(\ell)},\,\mathbf{e}_{j\to i}\right),
+\end{equation}
+where $\phi_{\mathrm{msg}}$ is a learnable function (in this project, a small MLP).
+
+\textbf{2. Aggregation.} Each node collects messages from all incoming neighbors $\mathcal{N}^{-}(i)=\{j : (j\!\to\! i)\in\mathcal{E}\}$. A common choice is summation (others include mean or max):
+\begin{equation}
+  \bar{\mathbf{m}}_i^{(\ell)} \;=\; \bigoplus_{j\in\mathcal{N}^{-}(i)} \mathbf{m}_{j\to i}^{(\ell)}
+  \quad\text{(here }\oplus\text{ is addition).}
+\end{equation}
+
+\textbf{3. Node update.} The node embedding is refined using its previous state and the aggregated messages:
+\begin{equation}
+  \mathbf{h}_i^{(\ell+1)} \;=\; \phi_{\mathrm{node}}\!\left(\mathbf{h}_i^{(\ell)},\,\bar{\mathbf{m}}_i^{(\ell)}\right).
+\end{equation}
+
+Stacking $\ell=1,\ldots,L$ such layers lets information propagate along paths in the graph: after $L$ layers, each node's representation can depend on features in its $L$-hop neighborhood (subject to aggregation and nonlinearity). That is how the model captures \emph{coupling} between distant parts of the network without flattening the whole state into one unstructured vector.
+
+\subsection{Edge-centric predictions and interaction networks}
+Some architectures also maintain and update a hidden state on each \emph{edge}, not only on nodes. That is natural when the quantity of interest lives primarily on links---here, each \emph{pipe} is an edge with a ten-point temperature profile. An \emph{interaction network} style block alternates node updates driven by edge-mediated messages with edge updates that depend on the two endpoint nodes and the previous edge state. Residual connections (adding the update to the previous state) help train deeper stacks by encouraging each layer to learn a small correction rather than a full remap.
+
+In \codefile{gnn\_model.py}, \codesnip{InteractionNetworkLayer} follows this pattern on the \emph{directed} pipe graph: messages flow \texttt{source\_to\_target} along the flow direction encoded in \codesnip{StaticData.Pipes}, which matches the hydraulic orientation used when the training data were generated.
+
+\subsection{Why use a GNN for a district heating network?}
+A district heating system is literally a graph: junctions are nodes, pipes are edges, and physics couples a pipe to its neighbors only through shared nodes. A dense fully connected network over all pipes would need $O(N_{\mathrm{pipes}}^2)$ interactions and would not encode sparsity. A GNN uses only existing edges, scales with the number of connections, and can generalize across networks with the same local edge feature dimension even if the global topology differs (subject to training coverage).
+
+In this project, the GNN does not replace the entire simulator: a fixed analytical layer handles dominant axial advection, and the message-passing stack learns a \emph{residual} correction so that training focuses on what the explicit sweep misses (losses, dispersion, model mismatch). The following section details that hybrid architecture and the concrete equations used in \codesnip{PhysicsAdvectionLayer} and \codesnip{DHN\_GNN}.
+
+\section{Data Pipeline: Collection, Processing, and Graph Formulation}
+\label{sec:gnn-data-pipeline}
+
+\subsection{Data Collection from FOM}
+\label{sec:gnn-data-collection}
+High-fidelity runs produce dynamic CSV logs under \codefile{pinn\_training\_data/} with names matching \codefile{pinn\_dynamic\_data\_*.csv}. During these snapshot-generation runs, the full-order model logs the state of every spatial control volume at every dynamic timestep. Each row typically identifies a timestep, a pipe index, a spatial position along the pipe ($x_{\mathrm{pos}}$), and physical fields such as the local water temperature and flow velocity. Because the control-volume grid depends on the maximum axial spacing \codesnip{delta\_x\_max} and the physical length of the pipe, the number of recorded points varies significantly between different pipes. This raw data contains the ground-truth thermal evolution but lacks the topological and geometric context needed for a graph neural network.
+
+\subsection{Processing and Physical Enrichment}
+\label{sec:gnn-data-processing}
+The rationale for explicitly separating data processing from graph generation is two-fold. First, the FOM outputs highly dynamic state data (temperatures, velocities) that are intrinsically tied to a varying control-volume grid. However, standard machine learning architectures rely on consistent features that encapsulate both dynamic states and the static physical priors governing them. Second, creating an intermediate, enriched tabular dataset decouples the physical extraction logic from the PyTorch-specific tensor formatting, making the dataset easier to verify, visualize, and debug before it is consumed by the training pipeline.
+
+To bridge this gap between raw simulation logs and machine learning features, the script \codefile{process\_data.py} performs physical enrichment. It loads the network's \emph{StaticData} object in \codesnip{TimeSeries} mode to extract structural properties that remain constant during the simulation. It builds a per-pipe reference table containing geometry (inner diameter, total length), roughness, and nominal diameter (DN). Furthermore, it maps each pipe's DN to precise insulation and casing dimensions via \codesnip{static.pipe\_dimensions}, which is critical for the GNN to implicitly learn heat loss behavior.
+
+This static properties table is merged into the dynamic export using a left-join on \codesnip{pipe\_index}. Finally, it adds a normalized spatial coordinate $x_{\mathrm{norm}} = x_{\mathrm{pos}} / \ell_p \in [0, 1]$ for each row, making spatial positions comparable across pipes of vastly different lengths. The merged table is written to a single enriched training file, ensuring every data point contains both its instantaneous dynamic state and its governing physical parameters.
+
+\begin{description}
+  \item[Input (\codefile{pinn\_dynamic\_data\_*.csv})] Raw FOM exports containing \codesnip{timestep}, \codesnip{pipe\_index}, \codesnip{x\_pos}, \codesnip{temperature}, and \codesnip{velocity}.
+  \item[Output (\codefile{final\_pinn\_training\_set.csv})] One row per control volume and timestep, with static pipe properties (\codesnip{total\_pipe\_length}, \codesnip{diameter\_inner}, \codesnip{d\_ins\_out}, etc.) appended and \codesnip{x\_normalized} populated.
+\end{description}
+
+\noindent Excerpt (pipe library, merge, and normalization from \codefile{process\_data.py}):
+\begin{verbatim}
+pipe_info = pd.DataFrame({
+    'pipe_index': np.arange(static.nbPipes),
+    'total_pipe_length': static.Pipes_l,
+    'diameter_inner': static.Pipes_d,
+    'roughness': static.Pipes_k,
+    'DN': static.Pipes_DN
+})
+pipe_info['d_ins_out'] = pipe_info['DN'].apply(lambda x: get_dim(x, 'd_ins_out'))
+pipe_info['d_cas_out'] = pipe_info['DN'].apply(lambda x: get_dim(x, 'd_cas_out'))
+pipe_info['d_st_out']  = pipe_info['DN'].apply(lambda x: get_dim(x, 'd_st_out'))
+enriched_df = pd.merge(dynamic_df, pipe_info, on='pipe_index', how='left')
+enriched_df['x_normalized'] = enriched_df['x_pos'] / enriched_df['total_pipe_length']
+enriched_df.to_csv('pinn_training_data/final_pinn_training_set.csv', index=False)
+\end{verbatim}
+
+\subsection{Graph Dataset Generation}
+\label{sec:gnn-graph-export}
+Machine learning on a network topology is most convenient when each timestep is represented as a distinct graph snapshot. A PyTorch Geometric graph requires a constant connectivity matrix (\codesnip{edge\_index}), node features (\codesnip{x}), edge features (\codesnip{edge\_attr}), and an optional global context vector (\codesnip{u}). The script \codefile{create\_graph\_dataset.py} reads the enriched \codefile{final\_pinn\_training\_set.csv} and structures it into these components.
+
+This graph dataset contains several salient features designed specifically for message-passing efficiency:
+
+\textbf{Fixed Spatial Resolution on Edges:} In the FOM, the number of raw control volumes varies dynamically per pipe based on its length and the internal meshing logic. Feeding variable-length arrays directly into a standard dense neural network layer is impossible. Therefore, the data generation process groups the rows by \codesnip{timestep} and \codesnip{pipe\_index}, and interpolates the scattered normalized positions and temperatures onto a fixed grid of $N=10$ equidistant stations strictly in the range $[0,1]$. A pipe with only one sample (a fully lumped model) receives a uniform ten-vector broadcasted across all stations. Edge attributes are thus standardized to a 14-dimensional vector: four scalar physical parameters (mean velocity, length, inner diameter, insulation outer diameter) followed by the ten interpolated temperatures. This allows the edge MLPs to learn exactly how geometry and insulation affect the spatial advection and decay of the thermal profile.
+
+\textbf{Static Topological Node Roles:} In the FOM's thermal solver, states are primarily tracked along the pipes (edges), while nodes primarily dictate mixing logic. Consequently, the nodes in the graph dataset do not carry dynamic temperature histories. Instead, they are described by a simple static categorical label representing their topological role (supply $+1$, return $-1$, junction $0$). This gives the message-passing GNN a crucial sense of flow directionality and boundary conditions when aggregating information at junctions.
+
+\textbf{Broadcasted Global Context:} District heating networks are heavily influenced by exogenous boundary conditions that affect all elements simultaneously. Global variables are extracted per timestep, including the raw timestep index, wall-clock \codesnip{datetime} if present, ambient temperature, and the plant's supply inlet temperature. During GNN training, this global context vector is broadcast to every node and edge, ensuring that heat loss predictions are appropriately scaled by the ambient weather, and incoming advection is scaled by the plant dispatch.
+
+\begin{description}
+  \item[\codefile{pinn\_training\_data/graph\_csvs/edges.csv}] One row per pipe and timestep: connectivity columns, the four scalar edge features, and \codesnip{T\_0}, \ldots, \codesnip{T\_9}.
+  \item[\codefile{pinn\_training\_data/graph\_csvs/nodes\_static.csv}] \codesnip{node\_id} and \codesnip{node\_type} for every node (time-invariant).
+  \item[\codefile{pinn\_training\_data/graph\_csvs/globals.csv}] One row per timestep: \codesnip{timestep}, \codesnip{datetime}, \codesnip{T\_ambient}, \codesnip{T\_supply\_inlet}.
+\end{description}
+
+\noindent Excerpt (per-pipe interpolation and feature assembly for the edge table from \codefile{create\_graph\_dataset.py}):
+\begin{verbatim}
+NUM_POINTS = 10
+x_vals = pipe_rows['x_normalized'].values
+t_vals = pipe_rows['temperature'].values
+if len(x_vals) < 2:
+    t_profile = np.full(NUM_POINTS, t_vals[0])
+else:
+    fixed_grid = np.linspace(0, 1, NUM_POINTS)
+    t_profile = np.interp(fixed_grid, x_vals, t_vals)
+feats = [vel, length, diam, ins] + t_profile.tolist()
+\end{verbatim}
+
+\section{Model Architecture: Advection Backbone and Interaction Network}
+\label{sec:gnn-architecture}
+
+Section~\ref{sec:gnn-primer} introduced message passing on the pipe--junction graph. Here the focus is the \emph{instantiation} used in code: the differentiable advection backbone (\codesnip{PhysicsAdvectionLayer}) plus the interaction-network stack inside \codesnip{DHN\_GNN}.
+
+To ensure physical consistency and prevent compounding errors over long prediction horizons, the model (\codesnip{DHN\_GNN} in \codefile{gnn\_model.py}) uses a hybrid architecture. Instead of learning the next temperature profile from raw inputs entirely end-to-end, it decomposes the thermal step into a known physical advection component and a neural correction component.
+
+\subsection{Physics Advection Layer}
+The \codesnip{PhysicsAdvectionLayer} acts as a differentiable baseline. It implements a fully analytical explicit upwind sweep on the fixed $N=10$ spatial grid. For each pipe, the grid spacing is uniform, $\Delta x = \ell / (N-1)$. 
+
+To maintain stability, the layer separates the pipes based on the sign of the velocity $v$. Assuming flow in the positive direction ($v \ge 0$), the inlet boundary condition is fixed to the previous step's inlet value, $T_0^{n+1} = T_0^n$. 
+
+The first interior point ($i=1$) is advanced using a First-Order Upwind spatial discretization combined with a Backward Euler time integration. Rearranging the standard form yields the explicit update:
+\begin{equation}
+    T_1^{n+1} = \frac{\Delta x T_1^n + v \Delta t T_0^{n+1}}{\Delta x + v \Delta t}
+\end{equation}
+
+For the remaining interior points ($i \ge 2$), the layer employs a Second-Order Upwind spatial discretization, matching the underlying FOM's \codesnip{ImplicitUpwind2} logic:
+\begin{equation}
+    T_i^{n+1} = \frac{2 \Delta x T_i^n + v \Delta t (4 T_{i-1}^{n+1} - T_{i-2}^{n+1})}{2 \Delta x + 3 v \Delta t}
+\end{equation}
+
+This operation natively captures the mass transport delay but purposefully ignores heat losses to the ground, which depend on complex insulation geometry and non-linear ground properties. The result is the purely advected profile $T_{\mathrm{advect}}$, from which the physics residual is extracted:
+\begin{equation}
+    R_{\mathrm{physics}} = T_{\mathrm{advect}} - T^{n}
+\end{equation}
+
+\noindent Excerpt (positive-velocity sweep core from \codefile{gnn\_model.py}):
+\begin{verbatim}
+A = 2 * dx_pos + 3 * v_pos * dt
+B = v_pos * dt
+t_steps = [T_old_pos[:, 0]]
+denom_1 = dx_pos + B
+num_1 = dx_pos * T_old_pos[:, 1].unsqueeze(1) + B * t_steps[0].unsqueeze(1)
+t_steps.append((num_1 / denom_1).squeeze(1))
+for i in range(2, num_points):
+    rhs = 2 * dx_pos * T_old_pos[:, i].unsqueeze(1) + \
+          B * (4 * t_steps[i-1].unsqueeze(1) - t_steps[i-2].unsqueeze(1))
+    t_steps.append((rhs / A).squeeze(1))
+T_new[mask_pos] = torch.stack(t_steps, dim=1)
+\end{verbatim}
+
+\subsection{Interaction Network and \codesnip{DHN\_GNN} Forward Pass}
+Operating in parallel to the physics layer is a graph neural network built from stacked \codesnip{InteractionNetworkLayer} blocks. This network is responsible for predicting the missing physics: dispersion, numerical diffusion correction, and importantly, heat loss to the ambient environment. 
+
+The \codesnip{InteractionNetworkLayer} subclasses PyTorch Geometric's \codesnip{MessagePassing} module. The graph uses a `source-to-target' message flow. Let $\bm{h}_i$ and $\bm{h}_j$ represent the latent node states for target node $i$ and source node $j$, and let $\bm{e}_{j \to i}$ represent the latent edge state for the pipe connecting them. 
+
+The layer operates in three mathematical steps:
+\begin{enumerate}
+    \item \textbf{Message Calculation:} An Edge Multi-Layer Perceptron ($\text{MLP}_{\text{edge}}$) generates a message vector by concatenating the features of the connected nodes and the edge itself.
+    \begin{equation}
+        \bm{m}_{j \to i} = \text{MLP}_{\text{edge}}([\bm{h}_j, \bm{h}_i, \bm{e}_{j \to i}])
+    \end{equation}
+    \item \textbf{Node Update:} The target node aggregates all incoming messages using addition, and a Node MLP ($\text{MLP}_{\text{node}}$) updates its state. A residual connection is applied to ensure stable learning of dynamic changes.
+    \begin{equation}
+        \bm{h}_i^{\text{new}} = \bm{h}_i + \text{MLP}_{\text{node}} \left( \left[\bm{h}_i, \sum_{j \in \mathcal{N}(i)} \bm{m}_{j \to i}\right] \right)
+    \end{equation}
+    \item \textbf{Edge Update:} Since PyTorch Geometric's \codesnip{propagate} directly returns node states, the edge state is updated manually using the same $\text{MLP}_{\text{edge}}$ to maintain synchronous representation.
+    \begin{equation}
+        \bm{e}_{j \to i}^{\text{new}} = \bm{e}_{j \to i} + \text{MLP}_{\text{edge}}([\bm{h}_j, \bm{h}_i, \bm{e}_{j \to i}])
+    \end{equation}
+\end{enumerate}
+
+\textbf{Full Forward Pass Strategy:} The \codesnip{DHN\_GNN} first embeds the raw features. The 14-dimensional raw edge attributes and the static node types are concatenated with the broadcasted global context (time, $T_{\mathrm{ambient}}$, $T_{\mathrm{supply\_inlet}}$) and passed through independent Encoders to enter the latent space. Three stacked Interaction Layers iteratively refine these latent states across the network graph. Finally, an Edge Decoder projects the final latent edge state down to the 10-dimensional \emph{correction residual} $R_{\mathrm{correction}}$. 
+
+The final predicted residual is simply the sum of both paths:
+\begin{equation}
+    R_{\mathrm{total}} = R_{\mathrm{physics}} + R_{\mathrm{correction}}
+\end{equation}
+
+\noindent Excerpt (\codesnip{DHN\_GNN.forward} structure):
+\begin{verbatim}
+velocity = edge_attr[:, 0].unsqueeze(1)
+length = edge_attr[:, 1].unsqueeze(1)
+current_profile = edge_attr[:, 4:]
+advected_profile = self.physics_layer(current_profile, velocity, length, dt_tensor)
+physics_residual = advected_profile - current_profile
+if cached_correction is not None:
+    correction_residual = cached_correction
+else:
+    x_latent = self.node_encoder(torch.cat([x, u_node], dim=1))
+    edge_latent = self.edge_encoder(torch.cat([edge_attr, u_edge], dim=1))
+    for layer in self.layers:
+        x_latent, edge_latent = layer(x_latent, edge_index, edge_latent)
+    correction_residual = self.edge_decoder(edge_latent)
+total_residual = physics_residual + correction_residual
+return total_residual, correction_residual
+\end{verbatim}
+
+\section{GNN Training and Data Utilization}
+\label{sec:gnn-training}
+
+Offline training is implemented in \codefile{train\_gnn.py}. It maps the exported graph CSVs to PyTorch tensors, evaluates the hybrid model \codesnip{DHN\_GNN} at each valid discrete time index $t$, and minimizes mean squared error between the predicted ten-point residual and a target residual obtained by differencing temperature profiles in successive snapshots. The subsections below specify tensor shapes, normalization of globals, the algebraic form of the target, how that target couples to the physics-plus-neural decomposition, the loss, and practical train/serve details.
+
+\subsection{Tensor layout and graph assembly}
+The graph connectivity is fixed in time: \codesnip{edge\_index}${}\in \mathbb{Z}^{2 \times N_{\mathrm{edges}}}$ is built once from \codefile{edges.csv} by sorting on \codesnip{pipe\_index} and stacking \codesnip{source\_node} and \codesnip{target\_node}. Node features $\bm{X} \in \mathbb{R}^{N_{\mathrm{nodes}} \times 1}$ are the static \codesnip{node\_type} values from \codefile{nodes\_static.csv} and are reused at every step.
+
+Edge data are dynamic. After sorting \codefile{edges.csv} by \codesnip{timestep} then \codesnip{pipe\_index}, the fourteen columns
+\[
+  [\texttt{velocity},\ \texttt{total\_pipe\_length},\ \texttt{diameter\_inner},\ \texttt{d\_ins\_out},\ T_0,\ldots,T_9]
+\]
+are stacked into $\bm{E} \in \mathbb{R}^{N_{\mathrm{time}} \times N_{\mathrm{edges}} \times 14}$. The $t$-th row of \codefile{globals.csv} (after sorting by \codesnip{timestep}) defines the global vector $\bm{u}_t \in \mathbb{R}^{3}$ for that snapshot. One training iteration therefore uses one graph instance with fixed \codesnip{edge\_index}, fixed $\bm{X}$, edge tensor $\bm{E}_t$, and globals $\bm{u}_t$.
+
+\subsection{Global feature normalization}
+The ambient and supply columns enter $\bm{u}_t$ in physical units. The discrete timestep index $\tau_t$ stored in the CSV is linearly scaled to $[0,1]$ for numerical stability:
+\begin{equation}
+  \mathrm{time\_norm}(t) \;=\; \frac{\tau_t - \tau_{\min}}{\tau_{\max} - \tau_{\min} + \varepsilon},
+  \qquad \varepsilon = 10^{-5},
+\end{equation}
+with $\tau_{\min}$ and $\tau_{\max}$ the min and max timestep over the training file. Thus
+\begin{equation}
+  \bm{u}_t = \bigl[\mathrm{time\_norm}(t),\ T_{\mathrm{amb}}(t),\ T_{\mathrm{supply,inlet}}(t)\bigr]^{\mathsf{T}}.
+\end{equation}
+Inside \codesnip{DHN\_GNN}, $\bm{u}_t$ is broadcast to every node and every edge before the encoders so boundary conditions affect all messages consistently.
+
+\subsection{Residual targets and alignment with the hybrid forward pass}
+Let $\bm{T}_t \in \mathbb{R}^{N_{\mathrm{edges}} \times 10}$ be the temperature block (last ten columns of $\bm{E}_t$). Let
+\begin{equation}
+  k \;=\; \Bigl\lfloor \frac{\mathrm{TARGET\_DT}}{\mathrm{DATA\_DT}} \Bigr\rfloor
+\end{equation}
+match \codesnip{int(TARGET\_DT / DATA\_DT)} in code. The supervised target is the profile change between snapshot $t$ and $t{+}k$:
+\begin{equation}
+  \bm{\Delta T}^{\star}_t \;=\; \bm{T}_{t+k} - \bm{T}_t.
+  \label{eq:gnn-target-residual}
+\end{equation}
+If rows are spaced by $\mathrm{DATA\_DT}$ seconds, then $k\,\mathrm{DATA\_DT} \approx \mathrm{TARGET\_DT}$; the physics layer is invoked with \codesnip{dt}$=$\texttt{TARGET\_DT}, so the explicit advection horizon matches the interval over which $\bm{\Delta T}^{\star}_t$ is defined.
+
+The model output decomposes as
+\begin{equation}
+  \widehat{\bm{\Delta T}}_t \;=\; \bm{R}_{\mathrm{physics}}(\bm{E}_t,\mathrm{TARGET\_DT})
+  \;+\; \bm{R}_{\mathrm{corr}}(\bm{X}, \bm{E}_t, \bm{u}_t;\,\bm{\theta}),
+\end{equation}
+where $\bm{R}_{\mathrm{physics}}$ is the advection-layer residual (no trainable parameters) and $\bm{R}_{\mathrm{corr}}$ is the interaction-network correction with weights $\bm{\theta}$. Ideal agreement implies $\bm{R}_{\mathrm{corr}} \approx \bm{\Delta T}^{\star}_t - \bm{R}_{\mathrm{physics}}$; minimizing $\lVert \widehat{\bm{\Delta T}}_t - \bm{\Delta T}^{\star}_t\rVert^2$ fits $\bm{\theta}$ so the neural path captures heat loss, dispersion, and discrepancies between the simplified sweep and the FOM, while the physics path fixes the dominant advective transport.
+
+\subsection{Loss function and optimization loop}
+Training minimizes mean squared error (\codesnip{MSELoss}), i.e.\ the average squared error over all edges and all ten profile indices:
+\begin{equation}
+  \mathcal{L}_t \;=\; \frac{1}{10\,N_{\mathrm{edges}}}
+  \sum_{e=1}^{N_{\mathrm{edges}}} \sum_{i=0}^{9}
+  \Bigl( \widehat{\Delta T}_{t,e,i} - \Delta T^{\star}_{t,e,i} \Bigr)^2.
+\end{equation}
+Each epoch loops $t = 0,\ldots,N_{\mathrm{time}} - k - 1$: \codesnip{optimizer.zero\_grad()}, forward with \codesnip{edge\_attr\_t}${}=\bm{E}_t$ and \codesnip{u\_t} of shape $[1,3]$, evaluate $\mathcal{L}_t$, \codesnip{loss.backward()}, and an AdamW step (default \texttt{LEARNING\_RATE}${}=0.001$). The architectural hyperparameters \texttt{HIDDEN\_SIZE}${}=48$ and \texttt{NUM\_LAYERS}${}=3$ must agree with \codefile{GNNIntegration.py} when loading the checkpoint. After training, \codesnip{torch.save(model.state\_dict(), \ldots)} persists only the learnable weights to \codefile{gnn\_dhn\_model.pth}.
+
+\noindent Excerpt (target formulation and optimization step from \codefile{train\_gnn.py}):
+\begin{verbatim}
+step_skip = int(TARGET_DT / DATA_DT)
+current_profile = edge_attr_tensor[t, :, -10:]
+next_profile = edge_attr_tensor[t+step_skip, :, -10:]
+target_residual = next_profile - current_profile
+optimizer.zero_grad()
+predicted_residual, _ = model(x_tensor, edge_index, edge_attr_t, u_t, dt=TARGET_DT)
+loss = criterion(predicted_residual, target_residual)
+loss.backward()
+optimizer.step()
+\end{verbatim}
+
+\subsection{Practical remarks}
+\begin{itemize}
+  \item \textbf{Training versus inference time.} The CSV uses linear \codesnip{time\_norm}; \codefile{GNNIntegration.py} applies a $24$-hour cyclic time coordinate at runtime so long simulations stay in-bounds---a deliberate mismatch between training and deployment inputs.
+  \item \textbf{Gradient flow.} \codesnip{PhysicsAdvectionLayer} has no parameters; learnable gradients arise from $\bm{R}_{\mathrm{corr}}$. The term $\bm{R}_{\mathrm{physics}}$ still enters $\mathcal{L}_t$ and shifts the effective target implied for $\bm{R}_{\mathrm{corr}}$ toward $\bm{\Delta T}^{\star}_t - \bm{R}_{\mathrm{physics}}$.
+  \item \textbf{Full-graph supervision.} Every pipe contributes to $\mathcal{L}_t$, so the message-passing stack fits network-wide coupling seen in the recorded snapshots, not isolated single-pipe fits.
+\end{itemize}
+
+\section{Integration into the Full-Order Model}
+\label{sec:gnn-integration}
+
+The GNN is not a stand-alone program: it is wired into the same quasi-dynamic driver that already runs \codesnip{ImplicitUpwind2}. Selecting \codesnip{TemperatureDynamicMode}${}={}$\texttt{'GNN'} in \codefile{Main.py} (via \codefile{ProgramModes.py}) leaves the coarse hydraulic cadence intact---\codesnip{TimeSeries.timestepDynamicHydraulic} still refreshes mass flows, pressures, and the nonlinear hydraulic solve---while only the \emph{fine} thermal advance along pipes is swapped for the surrogate. That design matters in practice: MPC, logging, and economics still read the same \codesnip{TimeSeries} fields (\codesnip{T}, \codesnip{Q\_loss\_Pipe}, pump work, etc.); only the internal pipe-resolved update changes.
+
+\subsection{Call path from the simulation engine}
+Each fine thermal tick is \codesnip{TimeSeries.timestepDynamic} in \codefile{TimeSeries.py}. Before delegating to the thermal integrator, the engine rebuilds the vector \codesnip{W} of effective thermal capacity rates (mass flow times $c_p$ along pipes, consumers, pumps, and supply paths). Fresh velocities and fluid properties therefore enter the thermal step together with the current nodal temperature vector \codesnip{T}. The thermal integrator itself is \codesnip{DynamicTemperature.Timestep(\ldots)}: for \texttt{'GNN'} it follows the same entry pattern as \texttt{'ImplicitUpwind2'}---\codesnip{spanControlVolumes} and \codesnip{buildSE} first---so downstream mixing logic (\codesnip{calcT}), boundary injection (\codesnip{setTValues}), and step bookkeeping (\codesnip{finishstep}) stay aligned with the rest of the codebase.
+
+On \codesnip{step}${}=0$, the pipe fields are initialized from the hydraulic state through \codesnip{StartValues} exactly as in the conventional dynamic modes. Only for \codesnip{step}${}>0$ does the branch diverge: \codesnip{setFirstControlElement} fixes the upstream degrees of freedom of each pipe string, and then \codesnip{calcGNN} replaces \codesnip{calcImplicitUpwind2}. In other words, the surrogate is sandwiched between the same spatial setup and the same nodal closure; the network never replaces the whole thermo-hydraulic model, only the axial thermal march along each pipe for one sub-step.
+
+\subsection{Lazy construction of the \codesnip{GNNPredictor}}
+The PyTorch wrapper is created on first use. When \codesnip{gnn\_predictor} is still \texttt{None}, \codesnip{DynamicTemperature.Timestep} constructs \codesnip{GNNPredictor('gnn\_dhn\_model.pth', StaticData)}. Loading the checkpoint is comparatively heavy, so it happens once per long-lived \codesnip{DynamicTemperature} instance rather than every sub-step. For MPC rollouts, \codefile{MPC.py} may pre-initialize the same predictor, then temporarily detach it from a copied \codesnip{TimeSeries} before \codesnip{deepcopy} to avoid duplicating large tensors and model weights, and re-attach the shared instance afterward---a practical detail when optimization spawns many short ``what-if'' simulations.
+
+\subsection{Bridging FOM control volumes and the ten-point surrogate grid}
+Inside the FOM, each pipe stores a list \codesnip{TPipe[$p$]} whose length equals the number of control volumes on that pipe (from \codesnip{spanControlVolumes} and \codesnip{delta\_x\_max}). The GNN, by contrast, was trained on a fixed axial stencil of ten samples. \codesnip{calcGNN} therefore implements a two-way bridge.
+
+First, \codesnip{spanControlVolumes} precomputes \codesnip{x\_physics\_normalized[$p$]}, the normalized positions $\in [0,1]$ of each FOM segment along pipe $p$, and a uniform query grid $x_{\mathrm{fix}} = \{0,\tfrac{1}{9},\ldots,1\}$. The current FOM profile is read by interpolating \codesnip{TPipe[$p$]} onto $x_{\mathrm{fix}}$, producing a $10$-vector per pipe that the network recognizes as $T_0,\ldots,T_9$. After the model returns a residual and the profile is updated as $T^{\mathrm{new}}_{\mathrm{fix}} = T^{\mathrm{old}}_{\mathrm{fix}} + \Delta T$, the inverse map sends those ten values back to the physical segment locations via interpolation onto \codesnip{x\_physics\_normalized[$p$]}, overwriting \codesnip{TPipe[$p$]} in place. Visually, one can picture the GNN operating on a coarse ``ruler'' along each pipe while the FOM keeps a finer or irregular tick marks; the two rulers are aligned by linear interpolation in both directions each sub-step.
+
+\subsection{\codesnip{GNNPredictor}: tensors, inputs, and cyclical time}
+\codefile{GNNIntegration.py} pins the architecture to the training recipe: \codesnip{DHN\_GNN} with \texttt{node\_in\_dim}${}=1$, \texttt{edge\_in\_dim}${}=14$, \texttt{global\_in\_dim}${}=3$, hidden size $48$, three interaction layers, output width $10$. After \codesnip{load\_state\_dict}, the model runs in eval mode on a chosen device (the default favors CPU for small networks to avoid PCIe and kernel launch overhead).
+
+Static pieces are cached once: \codesnip{edge\_index} from \codesnip{StaticData.Pipes}, node-type tensor \codesnip{x\_tensor}, and a per-pipe matrix of length, inner diameter, and insulation outer diameter (\codesnip{d\_ins\_out} from \codesnip{pipe\_dimensions}). Each forward pass only streams time-varying pipe velocities (from \codesnip{TimeSeries.v}) and the current $10\times N_{\mathrm{pipes}}$ temperature block. The concatenation order matches training exactly:
+\[
+  \texttt{edge\_attr} = [\bm{v},\ \ell,\ d,\ d_{\mathrm{ins,out}},\ T_0,\ldots,T_9].
+\]
+Globals use ambient \codesnip{T\_out} and the scalar supply setpoint passed into \codesnip{Timestep}, while time is embedded cyclically in seconds so multi-day runs never leave $[0,1]$:
+\begin{equation}
+  t_{\mathrm{sec}} = \texttt{timestep\_idx} \cdot \texttt{dt},
+  \qquad
+  \bm{u} = \left[\frac{t_{\mathrm{sec}} \bmod 86400}{86400},\ T_{\mathrm{amb}},\ T_{\mathrm{supply}}\right]^{\mathsf{T}}.
+\end{equation}
+The forward call runs under \codesnip{torch.no\_grad()} because inference does not require autograd.
+
+\noindent Excerpt (cyclical time and forward call):
+\begin{verbatim}
+current_time_seconds = timestep_idx * dt
+seconds_per_day = 24 * 3600
+time_norm = (current_time_seconds % seconds_per_day) / seconds_per_day
+u = torch.tensor([[time_norm, t_ambient, t_supply]], dtype=torch.float, device=self.device)
+edge_attr = torch.cat([vel_tensor, self.static_props_tensor, temp_tensor], dim=1)
+cache_input = self.cached_correction if use_cache else None
+pred_residual, new_correction = self.model(
+    self.x_tensor, self.edge_index, edge_attr, u, dt=float(dt),
+    cached_correction=cache_input)
+if not use_cache:
+    self.cached_correction = new_correction
+\end{verbatim}
+
+\subsection{Skip-step inference: cheap physics, occasional full messages}
+Evaluating three interaction layers on every fine step is often unnecessary because the explicit advection backbone already tracks the fastest signal (bulk transport). The integration therefore sets \codesnip{use\_cache}${}={}$\texttt{True} whenever $\texttt{step} \bmod N_{\mathrm{skip}} \neq 0$ with default $N_{\mathrm{skip}}={}$\codesnip{gnn\_skip\_steps}${}=5$. On those substeps, \codesnip{DHN\_GNN} still recomputes $\bm{R}_{\mathrm{physics}}$ with the current velocity and \codesnip{dt}${}={}$\codesnip{self.ti} but reuses the last $\bm{R}_{\mathrm{corr}}$ tensor from memory. When $\texttt{step} \bmod N_{\mathrm{skip}} = 0$, a full message-passing pass refreshes $\bm{R}_{\mathrm{corr}}$ and updates the cache. The result is a staircase of fidelity: the profile always feels fresh advection; the expensive graph correction moves in slower, smoother increments.
+
+\subsection{After the surrogate: nodal closure and physical heat-loss reporting}
+Once \codesnip{TPipe} is updated, the simulation does \emph{not} stop inside the neural block. \codesnip{calcT} rebuilds nodal temperatures from the pipe strings using the same mixing rules as the standard dynamic modes, and \codesnip{setTValues} enforces plant and consumer boundary behavior. \codesnip{finishstep} advances counters and histories.
+
+Because the GNN predicts temperatures but not an explicit loss flux, \codesnip{calcGNN} recomputes \codesnip{TimeSeries.Q\_loss\_Pipe[$p$]} from the new mean pipe temperature: where \codesnip{heatLossNorm} and \codesnip{pipe\_dimensions} exist, supply and return pipes use the appropriate partner temperature (network-wide return or supply average) in the correlation; otherwise a simple linear loss proportional to $(\bar{T}_p - T_{\mathrm{out}})$ with \codesnip{Ur} is used. Downstream code that integrates economics, efficiency, or constraint checks therefore continues to see physically structured loss powers rather than zeros or stale values from the previous integrator.
+
+This closes the loop from logged FOM data through enrichment, graph CSV export, offline training, and online substitution of the implicit thermal integrator by the hybrid GNN surrogate inside the existing quasi-dynamic simulation and optimization stack.
+
+\section{Model Predictive Control (MPC)}
+\label{sec:gnn-mpc}
+
+\subsection{What is MPC?}
+Model Predictive Control (MPC) is an advanced control strategy that uses a mathematical model of a system to optimize its future behavior over a rolling time window. At each control step, the algorithm solves an optimization problem to find a sequence of control actions that minimizes a specific cost function (like energy usage or monetary cost) subject to physical and operational constraints (like temperature limits and pressure bounds). Only the first control action of that optimal sequence is actually applied to the real system (or the simulation representing it). Then, the time window shifts one step forward, the current system state is measured or estimated anew, and the optimization is solved again over the new horizon. This ``receding horizon'' approach allows MPC to proactively anticipate future disturbances—such as weather changes or varying consumer heat demands—and react accordingly while strictly respecting safety limits.
+
+\subsection{The MPC approach in this project}
+The district heating simulator uses a nonlinear, simulation-based MPC formulated in \codefile{MPC.py}. Unlike traditional linear MPC, which relies on simplified matrix equations (like $x_{k+1} = A x_k + B u_k$), this implementation embeds the entire full-order thermo-hydraulic simulation engine (including the GNN surrogate) directly inside the optimization loop. 
+
+The primary control variable (the action to be optimized) is the supply temperature ($T_{\mathrm{supply}}$) injected at the power plant. The goal is to lower this temperature as much as safely possible to minimize heat losses to the ground and leverage dynamic energy prices, without violating pressure requirements at consumer substations or exceeding pipe velocity limits.
+
+Because the district heating physics are highly nonlinear (especially regarding flow distribution and temperature-dependent water properties), the optimization problem is non-convex. The controller therefore uses \codesnip{scipy.optimize.minimize} with either \codesnip{COBYLA} (derivative-free) or \codesnip{SLSQP} (sequential quadratic programming, can use bound constraints directly). The default in \codesnip{MPCController.\_\_init\_\_} is \codesnip{SLSQP}; \codefile{Main.py} currently passes \codesnip{COBYLA} for MPC runs in the shipped configuration.
+
+\subsection{Why constraints are necessary}
+\label{sec:gnn-mpc-constraints}
+
+The MPC minimizes money spent on gas (heat losses) and electricity (pumps), and nudges $T_{\mathrm{supply}}$ downward. Left unconstrained, that economic objective would typically drive the plant to the lowest allowable temperature and aggressive schedules, ignoring mechanisms that only appear inside the detailed simulation: a lower supply temperature changes densities and viscosities, shifts the hydraulic solution, and can starve distant consumers of differential pressure or push pressures and velocities into unsafe regions. Constraints encode \emph{what must never break} while costs encode \emph{what should be improved}.
+
+\begin{description}
+  \item[Plant pressures] A cap on outlet pressure protects piping, valves, and station equipment from overpressure; a floor on inlet pressure avoids conditions associated with poor pump suction or operational no-go regions in the hydraulic solver. These are hard safety and feasibility limits, not preferences.
+  \item[Consumer differential pressure] A minimum $\Delta p$ across house substations ensures that substation control valves can still deliver contracted flow and heat at peak conditions. Without it, an ``optimal'' trajectory might mathematically minimize losses while leaving parts of the network hydraulically unusable.
+  \item[Velocity cap] Limiting maximum $|v|$ in pipes limits erosion risk, noise, and stress on joints; it also keeps the model in a regime where the friction correlations and discretization are more trustworthy.
+  \item[Supply temperature box] Bounds on $T_{\mathrm{supply}}$ reflect material limits, stratification, heat-exchanger design, and regulatory or contractual delivery temperatures. They prevent the optimizer from proposing physically meaningless or contract-breaking setpoints.
+  \item[Ramp-rate limits] A maximum gradient of $T_{\mathrm{supply}}$ (K per hour) limits thermal shock on large steel mains and avoids unrealistic step changes that real actuators and district inertia cannot follow.
+\end{description}
+
+In \codefile{MPC.py}, some of these requirements appear twice: as \textbf{inequality constraints} passed to \codesnip{minimize} (box bounds and segment-to-segment temperature ramps for \codesnip{SLSQP}, and equivalent inequalities for \codesnip{COBYLA}), and as \textbf{large linear penalties} on hydraulic violations inside the objective (so that even if a solver relaxes a constraint numerically, gross infeasibility explodes the cost). Together they keep rollouts inside an engineering-feasible envelope while the optimizer searches.
+
+\subsection{How the MPC works}
+The optimization operates over a look-ahead \textbf{horizon} in hours (\codesnip{horizon\_hours}) and a \textbf{control step} length in minutes (\codesnip{control\_step\_minutes}). The number of control steps in the horizon is $N_{\mathrm{step}} = \lfloor \texttt{horizon\_hours}\times 60 / \texttt{control\_step\_minutes}\rfloor$. The class defaults are \texttt{horizon\_hours}${}=2$ and \texttt{control\_step\_minutes}${}=15$; \codefile{Main.py} overrides these when constructing the controller (e.g.\ \texttt{horizon\_hours}${}=12$ in the current driver). To reduce decision dimension, the trajectory is parameterized by \codesnip{n\_segments} (default $6$) constant plateaus: the optimizer searches $\bm{x}\in\mathbb{R}^{n_{\mathrm{seg}}}$, then expands to a sequence of length $n_{\mathrm{seg}}\cdot$\codesnip{steps\_per\_segment} with \codesnip{steps\_per\_segment}${}= N_{\mathrm{step}}\,/\!\!/\,n_{\mathrm{seg}}$ (integer floor division in Python). If $N_{\mathrm{step}}$ is not divisible by $n_{\mathrm{seg}}$, fewer than $N_{\mathrm{step}}$ control steps are simulated in the objective roll-out.
+
+During the search, the optimizer proposes a candidate sequence of supply temperatures. The \codesnip{MPCController.objective\_function} evaluates this sequence by simulating it into the future:
+\begin{enumerate}
+    \item \textbf{Deep Copy:} The current state of the simulation engine (\codesnip{TimeSeries}) is deep-copied. If the GNN is active, its PyTorch model reference is temporarily detached from the copy to avoid duplicating large weight tensors in memory, and reattached afterward.
+    \item \textbf{Forward Rollout:} For each segment in the candidate sequence, the simulator advances one control step (e.g., $15$ minutes). Inside that control step, the engine runs multiple fine thermal sub-steps (e.g., every $20$ seconds) using either the classic \codesnip{ImplicitUpwind2} scheme or the fast \codesnip{GNNPredictor}. 
+    \item \textbf{Cost accumulation:} Heat-loss power is $\sum_p Q_{\mathrm{loss},p}$ from \codesnip{Q\_loss\_Pipe} (updated each fine thermal step by \codesnip{ImplicitUpwind2} \emph{or} by \codesnip{calcGNN} in GNN mode). Pump power uses \codesnip{hydraulicPower} from the \emph{last} hydraulic solve---it is not recomputed inside every fine thermal sub-step. Both are integrated as $\int P\,\mathrm{d}t$ over the control interval, then priced via Section~\ref{sec:gnn-mpc-objective}. A small term linear in $T_{\mathrm{supply}}$ biases toward lower setpoints.
+    \item \textbf{Constraint checking:} After advancing the hydraulic state, \codesnip{simulate\_step} evaluates slacks at \emph{specific} indices: outlet pressure at \codesnip{vorlauf\_SupplieNodes[0]}, inlet pressure at \codesnip{Pumps\_startnode[0]}, and the \textbf{minimum} differential pressure over all consumer pairs \codesnip{vorlauf\_consumptionnode}${}-{}$\codesnip{ruecklauf\_consumptionnode}. The velocity check uses $\max_i |v_i|$ over \textbf{all} pipe velocities in \codesnip{sim\_engine.v} (the in-code comment refers to the plant outlet, but the implementation is network-wide). Limits: $p_{\mathrm{out}} \le 17.5$\,bar, $p_{\mathrm{in}} \ge 4.0$\,bar, $\Delta p_{\mathrm{house}} \ge 0.8$\,bar, $|v| \le 4.0$\,m/s.
+    \begin{itemize}
+        \item Violations feed the $10^{6}$-weighted sum in the objective (Section~\ref{sec:gnn-mpc-weights}).
+        \item Out-of-range $T_{\mathrm{supply}}$ during a rollout is only \textbf{logged} to the console, not added to the objective penalty (box limits are enforced via optimizer constraints).
+        \item Hydraulic slacks trigger the $10^{6}$-weighted penalty sum added to the cost (Section~\ref{sec:gnn-mpc-weights}), steering derivative-free solvers away from infeasible roll-outs.
+    \end{itemize}
+\end{enumerate}
+The optimizer systematically alters the candidate supply temperatures, repeatedly calling this forward rollout until it converges on a sequence that yields the minimum total penalized cost.
+
+\subsection{Objective function: economic cost, preferences, and penalties}
+\label{sec:gnn-mpc-objective}
+
+The scalar minimized by \codesnip{scipy.optimize.minimize} is built in \codesnip{MPCController.objective\_function}. It sums contributions over every control step $k$ in the rolled-out horizon. Each step first runs \codesnip{simulate\_step}, which integrates thermal and hydraulic effects and returns thermal loss energy $E_{\mathrm{heat},k}$ and pump energy $E_{\mathrm{pump},k}$ (both in joules) accumulated over the fine dynamic substeps inside that control interval.
+
+\textbf{Energy-to-money.} Energies are converted to megawatt-hours with $c_{\mathrm{J\to MWh}} = 1/(3.6\times 10^{9}) \approx 2.77778\times 10^{-10}$. Time-varying \textbf{gas} and \textbf{electricity} prices $\pi_{\mathrm{gas},k}$ and $\pi_{\mathrm{el},k}$ (EUR/MWh) come from \codesnip{CostModel.get\_last\_price\_before} (with sensible defaults if data are missing). Weighting coefficients from the controller (defaults in \codefile{MPC.py}) scale the two commodities: $w_{\mathrm{heat}} = 50$, $w_{\mathrm{pump}} = 0.5$. The \emph{economic} part of the step cost is therefore
+\begin{equation}
+  J_{\mathrm{eco},k} \;=\;
+  w_{\mathrm{heat}}\,\bigl(c_{\mathrm{J\to MWh}}\,E_{\mathrm{heat},k}\bigr)\,\pi_{\mathrm{gas},k}
+  \;+\;
+  w_{\mathrm{pump}}\,\bigl(c_{\mathrm{J\to MWh}}\,E_{\mathrm{pump},k}\bigr)\,\pi_{\mathrm{el},k}.
+\end{equation}
+Heat losses dominate the gas bill; pump work is multiplied by a smaller weight so that pressure/flow optimization does not ignore electricity entirely.
+
+\textbf{Preference for lower supply temperature.} The heat-loss term alone can be nearly flat in $T_{\mathrm{supply}}$ in some operating regimes (small gradients for the optimizer to follow). The code adds a \emph{regularizing} linear term $w_{T}\,\alpha_{T}\,T_{\mathrm{supply},k}$ with $w_{T} = 5$ and $\alpha_{T} = 0.5$~EUR/($^\circ$C$\cdot$step), i.e.\ \codesnip{weight\_t\_penalty * lower\_T\_penalty * T\_target}. That biases solutions toward lower setpoints whenever constraints allow, without replacing the physical heat-loss integral.
+
+\textbf{Trajectory smoothness.} Between consecutive values in the candidate sequence, the magnitude of the supply-temperature rate of change is compared to a limit $g_{\max} = 5$~K/h. If $|T_{k}-T_{k-1}|/(\Delta t_{\mathrm{ctrl}}/1\,\mathrm{h}) > g_{\max}$, an extra violation term $(\text{excess rate})\times 1000$ is added to a running \codesnip{total\_violation} buffer. This complements the explicit ramp constraints on the piecewise-constant segments.
+
+\textbf{Hydraulic soft constraints.} Let $\delta_{p,\mathrm{out},k}$, $\delta_{p,\mathrm{in},k}$, $\delta_{\Delta p,k}$, and $\delta_{v,k}$ denote nonnegative slack amounts by which outlet pressure exceeds its ceiling, inlet pressure falls below its floor, house $\Delta p$ falls below its minimum, or $|v|$ exceeds its cap, after the hydraulic refresh at step $k$. With penalty weight $w_{\mathrm{pen}} = 10^{6}$,
+\begin{equation}
+  J_{\mathrm{hyd},k} \;=\; w_{\mathrm{pen}}\,\bigl(\delta_{p,\mathrm{out},k}+\delta_{p,\mathrm{in},k}+\delta_{\Delta p,k}+\delta_{v,k}\bigr).
+\end{equation}
+Large $w_{\mathrm{pen}}$ makes constraint violations orders of magnitude more expensive than normal operating cost, so the optimizer prioritizes feasibility before fine-tuning euros.
+
+\textbf{Scaled return value.} The quantity passed to \codesnip{minimize} is
+\begin{equation}
+  J \;=\; \frac{1}{1000}\left(\sum_k \bigl(J_{\mathrm{eco},k} + w_{T}\alpha_{T} T_{\mathrm{supply},k}\bigr) \;+\; \sum_k J_{\mathrm{hyd},k} \;+\; J_{\mathrm{grad}}\right),
+\end{equation}
+where $J_{\mathrm{grad}}$ collects the ramp-rate violations described above. The outer factor $1/1000$ improves numerical scaling for the solver (\codesnip{result.fun} is thus in ``scaled'' units; the printed interpretation notes that raw cost is approximately $1000\times$ \codesnip{result.fun}).
+
+In summary, the objective blends \textbf{measured physical effects} (integrated loss and pump power from the simulator), \textbf{market inputs} (gas and electricity prices), \textbf{control preferences} (lean toward lower $T_{\mathrm{supply}}$), and \textbf{constraint enforcement} (ramps and hydraulic limits), so MPC does not reduce to ``minimize heat loss'' in isolation.
+
+\subsection{Weights and penalty factors (\codefile{MPC.py})}
+\label{sec:gnn-mpc-weights}
+
+All coefficients below are scalar attributes set in \codesnip{MPCController.\_\_init\_\_}; they are \emph{not} learned but chosen to balance competing terms so that the numerical value of $J$ is on a scale the optimizer can use and so that priorities (feasibility $\gg$ money $\gg$ fine preferences) are respected.
+
+\begin{description}
+  \item[\codesnip{weight\_heat\_cost}${}=50$] Multiplies the gas-charged part of each step, $J_{\mathrm{gas},k} = (c_{\mathrm{J\to MWh}} E_{\mathrm{heat},k})\,\pi_{\mathrm{gas},k}$. Because $E_{\mathrm{heat},k}$ is the integral of network heat-loss power (watts $\times$ seconds), this term is the main driver of operating cost. The factor $50$ amplifies that contribution relative to pump electricity so that reducing thermal losses (and thus gas) remains the dominant economic lever in the objective unless constraints force higher $T_{\mathrm{supply}}$ or flows.
+
+  \item[\codesnip{weight\_pump\_cost}${}=0.5$] Multiplies the electricity-charged part, $J_{\mathrm{el},k} = (c_{\mathrm{J\to MWh}} E_{\mathrm{pump},k})\,\pi_{\mathrm{el},k}$. Pump energy is typically much smaller than heat-loss energy in primary currency; the smaller weight $0.5$ (vs.\ $50$ for heat) prevents the optimizer from chasing negligible electrical savings at the expense of large gas-related changes, while still allowing hydraulic state to influence cost when prices or losses align.
+
+  \item[\codesnip{weight\_t\_penalty}${}=5$ and \codesnip{lower\_T\_penalty}${}=0.5$] These appear together as \codesnip{weight\_t\_penalty * lower\_T\_penalty * T\_target}, i.e.\ an effective coefficient $w_{T}\alpha_{T}=2.5$ multiplying $T_{\mathrm{supply},k}$ (in $^\circ$C) each control step. The comment in code describes $\alpha_{T}$ as creating a gradient toward lower $T_{\mathrm{supply}}$ when the heat-loss surface is flat. Increasing \codesnip{weight\_t\_penalty} or \codesnip{lower\_T\_penalty} strengthens that bias; decreasing them makes the optimizer rely almost entirely on the simulated heat integral.
+
+  \item[\codesnip{penalty\_weight}${}=10^{6}$] Applied \emph{per unit violation} to each hydraulic slack returned by \codesnip{simulate\_step}: outlet overpressure (bar), inlet underpressure (bar), house $\Delta p$ shortfall (bar), and velocity overrun (m/s). Because typical operating costs accumulated over the horizon are often of order $10^{2}$--$10^{4}$ in raw euro-like units before scaling, multiplying a $0.1$\,bar violation by $10^{6}$ yields $10^{5}$, which dominates $J$ until the trajectory moves back inside limits. The weights are \textbf{equal} across the four constraint types in code; differentiated priorities would require different multipliers per channel.
+
+  \item[Ramp-rate multiplier $1000$] When the temporal rate $|T_{k}-T_{k-1}|/(\Delta t_{\mathrm{ctrl}}/\mathrm{1\,h})$ exceeds \codesnip{grad\_max}${}=5$\,K/h, the excess (in K/h) is multiplied by $1000$ and added to \codesnip{total\_violation}. This is softer than the hydraulic barrier ($10^{6}$ per bar) but still stiff enough to discourage rapid setpoint zig-zags that would be penalized twice: once here and once through explicit segment ramp constraints in \codesnip{optimize}.
+
+  \item[Global scale $1/1000$] The return value \codesnip{(total\_cost + total\_violation) / 1000.0} uniformly shrinks $J$ so that COBYLA/SLSQP see numbers of moderate magnitude (comment: ``cost $\sim$241k $\to$ $\sim$241''). The \textbf{relative} balance among terms is unchanged; only the absolute scale passed to the solver moves. Interpreting \codesnip{result.fun} requires multiplying by $1000$ for a rough euro-equivalent reading of the unscaled sum.
+\end{description}
+
+\textbf{Tuning interpretation.} Raising \codesnip{weight\_heat\_cost} stresses gas savings; raising \codesnip{weight\_pump\_cost} stresses electricity; raising \codesnip{penalty\_weight} makes hydraulic feasibility almost mandatory before cost is improved; lowering \codesnip{penalty\_weight} risks acceptable-looking costs that correspond to infeasible pressures or velocities. The ramp multiplier and \codesnip{grad\_max} should be consistent with real plant ramp capabilities. Section~\ref{sec:gnn-mpc-objective} gives the algebraic placement of these factors in $J$.
+
+\subsection{COBYLA: constrained derivative-free optimization}
+\label{sec:gnn-mpc-cobyla}
+
+\codesnip{COBYLA} stands for \emph{Constrained Optimization BY Linear Approximations}. It is a derivative-free algorithm due to M.\,J.\,D.\ Powell, designed for \textbf{small to moderate} dimensional problems where the objective and constraints are expensive ``black boxes''---exactly the situation here, where each evaluation of $J(\bm{x})$ requires a full forward simulation of the district heating model over the MPC horizon.
+
+\textbf{What the algorithm needs.} COBYLA only requires the ability to compute $f(\bm{x})$ and, for each inequality constraint $c_i(\bm{x})\ge 0$, the constraint value at trial points $\bm{x}$. It does \emph{not} need gradients $\nabla f$ or $\nabla c_i$. That matters because:
+\begin{itemize}
+  \item the simulator is a long procedural chain (hydraulics, temperature dynamics, GNN or implicit thermal solver, integrals over time);
+  \item automatic differentiation through the whole stack is not used in the MPC loop;
+  \item finite-difference gradients of $f$ would be noisy and costly when the inner physics is stochastic-free but numerically stiff, or when a neural surrogate introduces tiny numerical ripples.
+\end{itemize}
+
+\textbf{How it works (conceptually).} Starting from an initial guess and a trust-region radius, COBYLA maintains a set of sample points at which $f$ and the $c_i$ have been evaluated. From these samples it builds \textbf{linear models} (affine approximations) of the objective and of each active constraint in the neighborhood of the current iterate. It then solves a \textbf{linear programming--style subproblem} inside a trust region: move $\bm{x}$ to reduce the linearized objective while respecting the linearized constraints. If the step improves the true $f$ (and feasibility) sufficiently, the trust region may expand; otherwise it shrinks and the linear models are refreshed with new samples. Iterations continue until step sizes or predicted reduction fall below tolerances.
+
+\textbf{Constraints in SciPy.} In \codesnip{scipy.optimize.minimize}, the \codesnip{COBYLA} implementation accepts inequality constraints of the form $c(\bm{x})\ge 0$ supplied via the \texttt{constraints} argument. Box bounds on individual variables are \emph{not} passed through a separate \texttt{bounds} argument (unlike \codesnip{SLSQP}); instead, lower and upper limits are typically encoded as pairs of inequalities, which \codefile{MPC.py} does when \codesnip{optimizer\_method == 'COBYLA'}.
+
+\textbf{Strengths and limitations.} Strengths: robustness to \emph{non-smooth} or \emph{noisy} objectives, direct handling of inequalities, and minimal user effort beyond providing $f$ and $c_i$. Limitations: convergence is generally to a \textbf{local} minimum (the problem is non-convex); progress can be slow if the trust region or scaling is poorly chosen; and very high dimensions are impractical because the linear models need enough well-placed samples. For this project, the decision vector has only \codesnip{n\_segments} temperatures (default six), which is well within COBYLA's intended regime.
+
+\textbf{Parameters used in \codefile{MPC.py}.} When COBYLA is selected, the options include \texttt{maxiter}${}=80$, a relaxed \texttt{tol}${}=10^{-2}$ (the objective is expensive and somewhat flat or noisy, so a tight algebraic tolerance is less meaningful than in smooth academic benchmarks), and \texttt{rhobeg}${}=1.0$ for the initial trust-region scale in the normalized decision space, encouraging larger exploratory moves early in the search.
+
+\subsection{Implementation details}
+The \codesnip{MPCController} is constructed when \codesnip{ProgramModes.TsupplyMode = 'MPC'} in \codefile{Main.py}. The constructor receives a \codesnip{CostModel} instance, horizon and step sizes, \codesnip{optimizer\_method}, and \codesnip{initial\_t\_supply} (aligned with the warm-up supply used in the main loop). The core entry point for each coarse stationary interval is \codesnip{optimize(\ldots)}.
+
+\begin{itemize}
+    \item \textbf{Bounds and segment ramps:} Box limits $[\texttt{T\_min},\texttt{T\_max}] = [80,150]^\circ$C apply to every segment. Ramp constraints limit the change between adjacent optimized segment values \emph{and} between \codesnip{prev\_T\_supply} and the first segment: over one segment duration $\Delta t_{\mathrm{seg}} = (\texttt{steps\_per\_segment}\times\texttt{control\_step\_minutes})/60$ hours, $| \Delta T | \le \texttt{grad\_max}\,\Delta t_{\mathrm{seg}}$ with \texttt{grad\_max}${}=5$\,K/h. For \codesnip{SLSQP}, bounds are passed to \codesnip{minimize}; for \codesnip{COBYLA}, \texttt{bounds=None} and the same limits are appended as inequalities $x_i-\texttt{T\_min}\ge 0$ and $\texttt{T\_max}-x_i\ge 0$.
+    \item \textbf{Optimizer method:} \codefile{Main.py} sets \codesnip{mpc\_optimizer = 'COBYLA'} (currently for both GNN and non-GNN thermal modes in the shipped file). Section~\ref{sec:gnn-mpc-cobyla} describes COBYLA; if \codesnip{SLSQP} is selected, \codefile{MPC.py} uses \texttt{ftol}${}=10^{-3}$ and \texttt{maxiter}${}=10$.
+    \item \textbf{Wrapped objective and callback:} The solver sees a vector of length \codesnip{n\_segments}. \codesnip{wrapped\_objective} maps $\bm{x}$ to a full trajectory via \codesnip{numpy.repeat} then calls \codesnip{objective\_function}. A \codesnip{callback} prints iteration index, scaled cost, and summary statistics every $10$ iterations (and for the first three).
+    \item \textbf{Return value and state update:} \codesnip{optimize} returns \codesnip{numpy.array([next\_T\_supply])} where \codesnip{next\_T\_supply}${}= \texttt{result.x[0]}$, sets \codesnip{prev\_T\_supply} to that value for the next MPC call, logs \codesnip{result.success}, and prints all segment temperatures. The main simulation applies only the first optimized value until the next stationary step.
+\end{itemize}
+
+\subsection{Feature catalogue of \codefile{MPC.py}}
+\label{sec:gnn-mpc-catalogue}
+
+This subsection lists behaviours implemented in the script that are not fully spelled out elsewhere.
+
+\begin{description}
+  \item[Constructor \codesnip{MPCController.\_\_init\_\_}] Arguments: \codesnip{cost\_model}, \codesnip{horizon\_hours} (default $2$), \codesnip{control\_step\_minutes} (default $15$), \codesnip{optimizer\_method} (default \texttt{'SLSQP'}), \codesnip{initial\_t\_supply} (default $120^\circ$C). Stores all limit constants (\codesnip{p\_out\_max}, \codesnip{p\_in\_min}, \codesnip{dp\_house\_min}, \codesnip{v\_max}, \codesnip{T\_min}, \codesnip{T\_max}, \codesnip{grad\_max}), segment counts, and cost weights discussed in Section~\ref{sec:gnn-mpc-weights}.
+
+  \item[\codesnip{get\_prices(dt)}] Queries \codesnip{cost\_model.get\_last\_price\_before} for gas (hub \texttt{TTF}, country \texttt{Netherlands}) and electricity (default logic inside \codesnip{CostModel}). If a price is \texttt{None}, falls back to $50$ or $100$~EUR/MWh respectively.
+
+  \item[\codesnip{simulate\_step(\ldots)}] Defines the end of the control interval as \codesnip{datetimeStationary[-1] + timedelta(minutes=control\_step\_minutes)} and runs fine thermal steps while \codesnip{datetimeDynamic[-1]} is before that target, each calling \codesnip{timestepDynamic} with scalar supply \codesnip{T\_supply\_target}. After the thermal burst, calls \codesnip{load\_meas\_values.updateTout} and \codesnip{timestepDynamicHydraulic}, then evaluates hydraulic slacks. Returns $(E_{\mathrm{heat}}, E_{\mathrm{pump}}, \texttt{violations\_dict})$ in joules and slack magnitudes.
+
+  \item[\codesnip{objective\_function(\ldots, gnn\_ref)}] Deep-copies the engine, re-attaches \codesnip{gnn\_predictor} from \codesnip{gnn\_ref} when provided, loops over the \emph{expanded} trajectory length. The first ramp penalty compares the first trajectory value to \codesnip{prev\_T\_supply}; subsequent steps compare consecutive trajectory entries. Prices are refreshed each step from the evolving simulation clock \codesnip{sim.datetimeStationary[-1]}.
+
+  \item[GNN and \codesnip{deepcopy}] If \codesnip{TemperatureDynamicMode = 'GNN'}, \codesnip{optimize} pre-builds \codesnip{GNNPredictor('gnn\_dhn\_model.pth', static\_data)} when missing, saves it in \codesnip{gnn\_ref}, sets \codesnip{gnn\_predictor} to \texttt{None} on the live engine, deep-copies, then restores the predictor on the original engine. The copy used inside the objective receives the shared \codesnip{gnn\_ref} each evaluation.
+
+  \item[\codefile{Main.py} integration] When \codesnip{TsupplyMode = 'MPC'}, each stationary step calls \codesnip{mpc\_controller.optimize(SimEngine, StaticData, hydraulicMesh, ProgramModes, LoadMeasValues)}. Optimized values can be accumulated and written to \codefile{simulation\_output/mpc\_optimized\_tsupply\_values.txt} for later replay under \codesnip{TsupplyMode = 'Custom'}. Optional blocks record structured arrays to \codefile{mpc\_training\_data.npy} for analysis or learning side experiments.
+\end{description}

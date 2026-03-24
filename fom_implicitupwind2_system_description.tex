@@ -1,0 +1,708 @@
+% System description only: full-order model (FOM) with dynamic temperature
+% via TemperatureDynamicMode = 'ImplicitUpwind2'.
+% Paste into a larger report with \input{fom_implicitupwind2_system_description}
+% or copy the environments below into your document preamble/sections.
+
+\section{Network topology and static model structure}
+
+The district heating network is defined by semicolon-separated CSV tables under
+\texttt{Testnetz/\dots/staticdata/}, which \texttt{StaticData.readData} loads and
+\texttt{StaticData.convertAllData} converts into numerical arrays and index sets.
+Nodes carry a type flag in the third column of \texttt{Nodes.csv}: value~$+1$ marks
+supply-side (Vorlauf) nodes and $-1$ marks return-side (R\"ucklauf) nodes; these
+sets drive classification of pipes into supply pipes and return pipes according to
+whether the pipe's nominal start node lies in the supply or return node set.
+Directed edges are given by \texttt{Pipes.csv}: each row specifies a start node,
+target node, length, inner diameter, roughness, and an auxiliary index. The
+incidence structure uses \texttt{startnode} and \texttt{targetnode} per pipe to
+build sparse connectivity matrices \texttt{M\_n} and \texttt{M\_p} and the
+combined incidence~\texttt{M}. Pumps add additional directed edges between pump
+start and target nodes. Supplies connect Vorlauf and R\"ucklauf injection points
+via \texttt{Supplies.csv}; consumers (outlets) attach a Vorlauf connection and
+a separate R\"ucklauf connection through \texttt{Outlets.csv} / \texttt{OutletsE}
+and \texttt{OutletsM}, with heat demand, consumer type, and reference
+temperatures carried as parameters. Nominal pipe inner diameters are mapped to
+discrete nominal size classes (\texttt{DN\dots}) and a library
+\texttt{pipe\_dimensions} of steel, insulation, and casing outer diameters for
+layered heat-loss models. Geometric pipe data include cross-sectional area
+\texttt{Pipes\_A}, length \texttt{Pipes\_l}, and height difference along each
+link for the hydraulic mesh.
+
+\section{Hydraulic--thermal coupling in the full-order time-stepping arrangement}
+
+In dynamic temperature mode (\texttt{TempratureCalculationMode = 'dynamic'}),
+\texttt{TimeSeries} keeps a full-order nodal state vector
+$\mathbf{T}\in\mathbb{R}^{N_{\mathrm{nodes}}}$ of fluid temperatures and, on a
+coarser stationary clock, solves the hydraulic problem (mass flows~\texttt{m\_i}
+through pipes, pressures, pump and consumer flows) using the same graph. Between
+successive stationary hydraulic updates, the simulation clock
+\texttt{datetimeDynamic} is advanced in steps of \texttt{dynamicTimestep}
+(seconds), and each such sub-step calls \texttt{timestepDynamic}. There,
+enthalpy-weighted connectivity weights are assembled as
+$\mathbf{W} = |\dot{m}|\,c_p$ along pipes, pumps, consumer branches, and supply
+branches (concatenation of absolute mass flows times local specific heat). Pipe
+velocities follow $\mathbf{v} = \dot{m}/(\rho\,A)$ with $\rho$ and $c_p$ on each
+pipe taken as averages of the adjoining nodal values from steam-table properties
+(\texttt{waterProperties} during the preceding hydraulic solve). Thus the
+thermal FOM uses the \emph{current} hydraulic field (including possible flow
+reversal via the sign of~\texttt{m\_i}) while temperatures evolve on the finer
+dynamic grid.
+
+\section{Data flow and integration in the FOM}
+
+The executable driver (\texttt{Main.py}) wires static network data, the hydraulic
+mesh, the time-stepping engine, optional measurement files, and output collectors
+into one pipeline. This section describes how information moves between those
+components when \texttt{SimulationEngine = 'FOM'}, i.e.\ when the simulation
+object is an instance of \texttt{TimeSeries} (not \texttt{ROMTimeSeries}).
+
+\paragraph{Startup: configuration and read-only network data.}
+\texttt{ProgramModes} holds run-time switches (time range, thermal mode,
+\texttt{TemperatureDynamicMode}, heat-loss model, supply-temperature mode,
+measurement usage, snapshot flags). \texttt{StaticData.readData} loads the CSV
+tables from the configured test-network folder; \texttt{convertAllData} derives
+incidence matrices, pipe areas, consumer/supply index lists, and DN-based
+insulation geometry. This structure is treated as fixed for the run: the thermal
+and hydraulic kernels receive \texttt{StaticData} by reference but do not modify
+topology. \texttt{hydraulicMesh.MeshPrep(StaticData)} builds the sparse hydraulic
+unknown layout used inside \texttt{TimeSeries} for Newton--Raphson solves.
+The FOM engine is then constructed as
+\texttt{SimEngine = TimeSeries(StaticData, hydraulicMesh, ProgramModes)}, which
+allocates nodal arrays (\texttt{T}, \texttt{p}, \texttt{rho\_Nodes}, etc.),
+pipe-level properties, and---if \texttt{TempratureCalculationMode} is
+\texttt{'dynamic'}---a nested \texttt{DynamicTemperature} object governed by
+\texttt{ProgramModes}. \texttt{calcThermalResistanceVertical} fills
+\texttt{Ur} from layered resistances and \texttt{pipe\_dimensions}, feeding the
+simple heat-loss branch of the thermal scheme. \texttt{datestart} seeds
+\texttt{datetimeStationary} and, in dynamic mode, \texttt{datetimeDynamic}.
+
+\paragraph{Time-varying boundary and measurement integration.}
+\texttt{LoadMeasValues} is a separate service object: it does not own the
+network graph but supplies or refreshes scalar boundary drivers when enabled.
+\texttt{TemperatureOutside} reads an hourly ambient temperature series from a
+text file (semicolon-separated; datetimes and \texttt{TT\_TU}) into internal
+lists. During the simulation, \texttt{updateTout(SimEngine, ProgramModes)}
+aligns \texttt{SimEngine.T\_out} (and demand-related averages such as
+\texttt{T\_mean}) with the ambient value for the current simulation hour, so heat
+losses and consumption profiles track outdoor conditions. If plant
+measurements are used (\texttt{PowerInput} or \texttt{TInput} not both
+\texttt{'None'}), \texttt{loadmat} appends per-day MATLAB structs from a dated
+file path, and methods such as \texttt{SupplyTemperature} interpolate the plant
+supply temperature time series for a given \texttt{datetime}. Those paths are
+external to the repository layout and must exist on the machine where the case
+is run. When measurements are disabled, supply temperature for the thermal step is
+taken from \texttt{Main}'s policy: fixed default, a user-defined list
+(\texttt{Custom}), replay arrays from \texttt{fom\_snapshots} (\texttt{BenchmarkReplay}),
+or an MPC controller that reads \texttt{SimEngine} state and returns a new
+\texttt{T\_supply} array each stationary interval.
+
+\paragraph{Warm-up and main loop scheduling.}
+The driver optionally backdates \texttt{datetimeStationary} and
+\texttt{datetimeDynamic} and runs a warm-up segment so that pipe CVs and nodal
+temperatures are not left at artificial initials when the reporting window
+starts. A full stationary step can be used to prime pressures and flows; in
+dynamic mode, each warm-up ``outer'' tick calls
+\texttt{timestepDynamicHydraulic} (demand update, water properties, hydraulic
+solve) and then repeatedly \texttt{timestepDynamic} until the dynamic clock
+reaches the end of the current stationary interval
+(\texttt{datetimeStationary[-1] + time\_change\_stationary}). The same pattern
+applies in the main production loop: between hydraulic updates, many short
+thermal steps march \texttt{datetimeDynamic} forward. Thus the FOM integrates
+\emph{frozen} hydraulic fields (mass flows, densities, $c_p$, velocities) over
+sub-intervals of length \texttt{dynamicTimestep}, then refreshes those fields on
+the coarser stationary grid.
+
+\paragraph{Data paths through one dynamic thermal step.}
+\texttt{timestepDynamic} first rebuilds the enthalpy-weight vector
+\texttt{W} from the latest $|\dot m|$ and $c_p$ on pipes, pumps, consumers, and
+supplies. It passes \texttt{StaticData}, the \texttt{TimeSeries} instance
+(\texttt{self}), \texttt{ProgramModes}, and the current \texttt{Tsupply} vector
+into \texttt{DynamicTemperature.Timestep}. Inside that call, \texttt{spanControlVolumes}
+may refresh CV counts and \texttt{ControlLength}; \texttt{buildSE} reads
+\texttt{m\_i} to orient edges; pipe temperatures are updated
+(\texttt{calcImplicitUpwind2} in the mode of interest); \texttt{calcT} and
+\texttt{setTValues} write mixed and constrained nodal temperatures into
+\texttt{self.Tk} and return them as the new \texttt{SimEngine.T} once
+\texttt{step > 0}. Auxiliary outputs include \texttt{Q\_loss\_Pipe} on
+\texttt{TimeSeries} for logging and cost models. The driver may also assign
+\texttt{SimEngine.W} immediately before \texttt{timestepDynamic} so that the
+thermal step always sees weights consistent with the latest hydraulic iteration
+when the outer script explicitly refreshes them.
+
+\paragraph{Hydraulic refresh and coupling back to thermal inputs.}
+\texttt{timestepDynamicHydraulic} recomputes heat demand \texttt{Q} via
+\texttt{updateQ} (standard profiles weighted by outdoor temperature statistics),
+derives consumer mass flows from temperature differences, assembles the nonlinear
+hydraulic system, and iterates \texttt{NewtonRaphsonStep} until convergence.
+Updated \texttt{m\_i}, \texttt{p}, and \texttt{v} become the inputs for the next
+batch of dynamic thermal steps. \texttt{waterProperties} ties density and
+specific heat to nodal \texttt{(p,T)} through the steam table, closing the loop
+between temperature and hydraulics on the next stationary solve.
+
+\paragraph{Observation and archival outputs.}
+State trajectories are appended to \texttt{PlotResult} (nodal \texttt{T},
+\texttt{m\_i}, \texttt{p}, powers, optional \texttt{T\_supply} series) for
+plotting and CSV export. If snapshot saving is enabled, \texttt{Main} copies
+\texttt{SimEngine.T}, nodal fluid properties, aggregated and per-pipe heat losses,
+\texttt{T\_out}, and the \texttt{Tsupply} used into NumPy archives under
+\texttt{fom\_snapshots} (or a benchmark output folder), producing files that
+downstream ROM or analysis scripts consume independently of the live FOM run.
+
+\section{Thermal state: control volumes along pipes and nodal mixing}
+
+The class \texttt{DynamicTemperature} stores the full-order thermal detail in
+lists \texttt{TPipe[$p$]}: for each pipe~$p$, a string of control-volume (CV)
+temperatures along the pipe axis. The number of CVs per pipe is
+$n_{\mathrm{cv},p} = \lceil \ell_p / \Delta x_{\max}\rceil + 1$ with
+\texttt{delta\_x\_max} from \texttt{ProgramModes}, giving a uniform spacing
+$\Delta x_p = \ell_p/(n_{\mathrm{cv},p}-1)$. At the first dynamic step
+(\texttt{step = 0}), \texttt{StartValues} initializes each CV by linear
+interpolation between the temperatures at the pipe's start and target nodes in
+the \emph{nominal} CSV orientation. On later steps, \texttt{buildSE} constructs a
+directed ``inflow to node'' map: for each pipe and pump edge, if mass flow is
+negative, start and target are swapped so that temperature transport follows the
+actual flow direction. Matrix $\mathbf{S}_e\in\{0,1\}^{N_{\mathrm{nodes}}\times
+N_{\mathrm{edges}}}$ has a single~$1$ in row~$j$ for the edge whose head node
+is~$j$ (fluid arriving at~$j$). Before updating interior CVs,
+\texttt{setFirstControlElement} sets the boundary CV at the inflow end of each
+pipe to the current temperature of the upstream node. After the advection--loss
+update (\texttt{calcImplicitUpwind2}), \texttt{calcT} forms, for each edge, the
+fluid temperature \emph{leaving} toward its head node: for $\mathbf{v}_p>0$ this
+is the downstream-most CV of pipe~$p$; for $\mathbf{v}_p<0$ it is the
+upstream-most CV. Pump edges use the temperature at the corresponding upstream
+node from the reoriented start list. Nodal fluid temperatures before boundary
+overrides are then obtained by enthalpy flux mixing,
+\[
+  T_k = \frac{\bigl(\mathbf{S}_e (\mathbf{W}_{1:E}\odot \mathbf{T}_A)\bigr)_k}
+             {\bigl(\mathbf{S}_e \mathbf{W}_{1:E}\bigr)_k}\,,
+\]
+with $\mathbf{T}_A$ the arriving fluid temperatures and $\mathbf{W}$ enthalpy
+weights; zero denominators are guarded. Finally \texttt{setTValues} imposes
+supply temperatures on Vorlauf supply nodes, aggregates consumer return
+temperatures from outlet heat balance (power~$Q$, reference temperature, and
+$\dot{m}c_p$), and writes these constraints back into~$\mathbf{T}_k$, which
+becomes the new~$\mathbf{T}$ for the network.
+
+\section{ImplicitUpwind2: discrete model along each pipe}
+\label{sec:implicitupwind2-narrative}
+
+With \texttt{TemperatureDynamicMode = 'ImplicitUpwind2'}, the pipe interior is
+advanced by a scheme that combines a second-order backward differentiation
+formula (BDF2) in time---using \texttt{TPipe\_old} and \texttt{TPipe\_older} as
+the two previous time levels---with upwind discretization in space along the CV
+string. For positive~$\mathbf{v}_p$, transport uses backward (upwind) neighbors
+toward increasing index~$i$; for negative~$\mathbf{v}_p$, the stencil is mirrored
+(forward upwind in index). The first interior CV adjacent to the inflow boundary
+uses a \emph{first-order} spatial coupling to the boundary value; deeper CVs
+($i\ge 2$ or the symmetric indices for reverse flow) use a \emph{second-order}
+upwind pattern involving two upstream CVs along the flow direction.
+
+Two heat-loss regimes exist in code. If \texttt{HeatLossMode} is
+\texttt{'default'} or \texttt{'simple'}, losses are proportional to a mean
+temperature along the pipe versus ambient \texttt{T\_out}, with an effective
+coefficient derived from length, cross-section, $\rho c_p$, and the pipe
+thermal resistance vector \texttt{Ur} (overall resistance per unit length,
+including soil and layered insulation when \texttt{calcThermalResistanceVertical}
+has been applied in the simulation setup). The discrete update adds a relaxation
+toward~$T_{\mathrm{out}}$ consistent with that linear loss model. If
+\texttt{HeatLossMode} is \texttt{'Norm'} or \texttt{'EMCM'}, the loss rate per
+metre is computed from detailed correlations (\texttt{heatLossNorm},
+\texttt{heatLossEMCM}) using pipe DN geometry, ambient temperature, and
+network-averaged supply or return temperatures; an alternative branch in the
+same code path can incorporate mean temperatures of thermally neighbouring pipes
+when \texttt{HeatLossNextPipe = 'Yes'} and the corresponding pipe-index map is
+populated from static data. The resulting heat loss is
+converted to a uniform source term~$S_p$ in the CV equations (proportional to
+$-Q_{\mathrm{loss}}/(\rho c_p A)$) and stored in \texttt{Q\_loss\_Pipe} for
+energy accounting. After each step, \texttt{TPipe\_older} and \texttt{TPipe\_old}
+are shifted to maintain the BDF2 history.
+
+\section{Mathematical structure of the full-order model}
+\label{sec:math-structure}
+
+This section collects the discrete equations implemented for the thermal FOM
+with \texttt{ImplicitUpwind2}. Hydraulics provide, at each coupling instant,
+signed pipe mass flows $\dot m_p$, from which velocities
+$v_p=\dot m_p/(\rho_p A_p)$ and enthalpy weights
+$W_e=|\dot m_e|\,c_{p,e}$ are formed for each hydraulic edge~$e$ (pipe, pump,
+consumer, or supply leg). The thermal unknowns on the dynamic grid are the
+pipe control-volume temperatures $T_{p,i}^n$ for pipe $p$,
+$i\in\{0,\ldots,N_p-1\}$, with $N_p=n_{\mathrm{cv},p}$, and the nodal
+temperatures $T_k^n$ after mixing and boundary closure; superscript~$n$ denotes
+the dynamic time level with step $\Delta t\equiv\texttt{dynamicTimestep}$. The
+implementation keeps two prior pipe fields $T_{p,i}^{n-1}$ and $T_{p,i}^{n-2}$
+(\texttt{TPipe\_old}, \texttt{TPipe\_older}) for the BDF2 time derivative.
+
+\paragraph{Boundary control volumes along each pipe.}
+The directed start list (\texttt{self.start}) already reflects flow direction
+(ends swapped when $\dot m_p<0$). Before the advection--loss update,
+\texttt{setFirstControlElement} sets the inflow-end CV to the upstream nodal
+temperature: if $v_p\ge 0$, then $T_{p,0}^n=T_{\mathrm{up}}^n$; if $v_p<0$,
+then $T_{p,N_p-1}^n=T_{\mathrm{up}}^n$. The interior schemes in
+\texttt{calcImplicitUpwind2} then march away from that boundary (increasing
+index for $v_p\ge 0$, decreasing for $v_p<0$).
+
+\paragraph{BDF2 time differencing.}
+The combination $4T^{n-1}-T^{n-2}$ corresponds to treating the time derivative
+with second-order backward differencing: formally,
+$3T^n/2$ appears in consistent BDF2 rearrangements; the code groups coefficients
+so that $T^n$ is solved explicitly from known $T^{n-1}$, $T^{n-2}$, and
+(implicit) upwind neighbours at level~$n$.
+
+\paragraph{Simple heat loss (\texttt{default}/\texttt{simple}).}
+Let $U_{r,p}$ be the total thermal resistance per unit length of pipe~$p$,
+$A_p$~the cross-sectional area, and $\rho_p$, $c_{p,p}$ the fluid properties on
+that pipe. Define
+\[
+  k_p \;=\; \frac{1}{\rho_p\,c_{p,p}\,A_p\,U_{r,p}}\,.
+\]
+The linear loss model uses a mean fluid temperature along the pipe taken from
+the \emph{nominal} graph endpoints,
+$\overline{T}_p=\tfrac{1}{2}\bigl(T_{\mathrm{start}(p)}+T_{\mathrm{targ}(p)}\bigr)$,
+and sets the total pipe heat loss to
+$Q_{\mathrm{loss},p}=(\ell_p/U_{r,p})\,(\overline{T}_p-T_{\mathrm{out}})$
+(stored in \texttt{Q\_loss\_Pipe}). For $v_p\ge 0$, with uniform spacing
+$\Delta x_p=\ell_p/(N_p-1)$, the code updates $T_{p,1}^n$ from the inflow boundary
+$T_{p,0}^n$ as
+\begin{equation}
+  T_{p,1}^{n}
+  \;=\;
+  \frac{
+    4T_{p,1}^{n-1}-T_{p,1}^{n-2}
+    + 2\,\dfrac{v_p\,\Delta t}{\Delta x_p}\,T_{p,0}^{n}
+    + 2\,\Delta t\,k_p\,T_{\mathrm{out}}
+  }{
+    3 + 2k_p\Delta t + 2\,\dfrac{v_p\,\Delta t}{\Delta x_p}
+  }\,,
+\end{equation}
+and for $i=2,\ldots,N_p-1$,
+\begin{equation}
+  T_{p,i}^{n}
+  \;=\;
+  \frac{
+    4T_{p,i}^{n-1}-T_{p,i}^{n-2}
+    + \dfrac{v_p\,\Delta t}{\Delta x_p}\,\bigl(4T_{p,i-1}^{n}-T_{p,i-2}^{n}\bigr)
+    + 2\,\Delta t\,k_p\,T_{\mathrm{out}}
+  }{
+    3 + 2k_p\Delta t + 3\,\dfrac{v_p\,\Delta t}{\Delta x_p}
+  }\,.
+\end{equation}
+For $v_p<0$, the same structure applies with $|v_p|$ and a forward (in index)
+stencil: the CV adjacent to the inflow boundary at index $N_p-1$ is updated
+first, then indices decrease, using $T_{p,N_p-1}^{n}$ as boundary and
+combinations $4T_{p,i+1}^{n}-T_{p,i+2}^{n}$ for deeper interior points.
+
+\paragraph{Correlation-based heat loss (\texttt{Norm}/\texttt{EMCM}).}
+Let $q_{\mathrm{loss},p}$ denote the heat loss per metre returned by the
+selected correlation (a function of local fluid temperature, adjacent-network
+temperatures, ambient $T_{\mathrm{out}}$, and DN geometry). The total loss is
+$Q_{\mathrm{loss},p}=q_{\mathrm{loss},p}\,\ell_p$. The uniform source term in
+the energy balance is
+\[
+  S_p \;=\; -\,\frac{q_{\mathrm{loss},p}}{\rho_p\,c_{p,p}\,A_p}\,
+  \qquad\bigl[\mathrm{K}/\mathrm{s}\bigr]\,.
+\]
+For $v_p\ge 0$, the implementation uses a flux-form update: for $i=1$,
+\begin{equation}
+  T_{p,1}^{n}
+  \;=\;
+  \frac{
+    \bigl(4T_{p,1}^{n-1}-T_{p,1}^{n-2}\bigr)\,\Delta x_p
+    + 2S_p\,\Delta t\,\Delta x_p
+    + 2\,v_p\,\Delta t\,T_{p,0}^{n}
+  }{
+    2\,v_p\,\Delta t + 3\,\Delta x_p
+  }\,,
+\end{equation}
+and for $i=2,\ldots,N_p-1$,
+\begin{equation}
+  T_{p,i}^{n}
+  \;=\;
+  \frac{
+    \bigl(4T_{p,i}^{n-1}-T_{p,i}^{n-2}\bigr)\,\Delta x_p
+    + 2S_p\,\Delta t\,\Delta x_p
+    + v_p\,\Delta t\,\bigl(4T_{p,i-1}^{n}-T_{p,i-2}^{n}\bigr)
+  }{
+    3\,v_p\,\Delta t + 3\,\Delta x_p
+  }\,.
+\end{equation}
+The $v_p<0$ branch is analogous with $|v_p|$ and the forward-in-index stencil.
+After all pipes are updated, the history is shifted:
+$T^{n-2}\leftarrow T^{n-1}$, $T^{n-1}\leftarrow T^{n}$ (copies of each pipe
+vector).
+
+\paragraph{Nodal mixing as a sparse linear map.}
+Let $E=N_{\mathrm{pipes}}+N_{\mathrm{pumps}}$. The matrix
+$\mathbf{S}_e\in\{0,1\}^{N_{\mathrm{nodes}}\times E}$ selects the head node of
+each reoriented pipe or pump edge. Let $T_{A,e}$ be the fluid temperature
+\emph{arriving} along edge~$e$ (outlet CV of the pipe, or upstream nodal
+temperature for pump edges), and $W_e$ the corresponding $|\dot m|c_p$. Before
+boundary overrides,
+\begin{equation}
+  T_k^{*,n}
+  \;=\;
+  \frac{\sum_{e=1}^{E} (\mathbf{S}_e)_{ke}\,W_e\,T_{A,e}}
+       {\sum_{e=1}^{E} (\mathbf{S}_e)_{ke}\,W_e}\,,
+  \qquad k=1,\ldots,N_{\mathrm{nodes}}\,,
+\end{equation}
+with the convention that a zero denominator is replaced to avoid division by
+zero. Thus $\mathbf{T}^{*,n}$ is the enthalpy-flux average of all inflows at
+each node.
+
+\paragraph{Algebraic boundary and consumer closure.}
+The vector $\mathbf{T}^{*,n}$ is modified by \texttt{setTValues}: Vorlauf supply
+nodes receive the imposed supply temperature $T_{\mathrm{supply}}$; return-side
+temperatures at consumer aggregation nodes are obtained from the outlet heat
+balance using prescribed heat rate~$Q$, reference temperature, and
+$\dot m c_p$ at each outlet, then merged where multiple outlets share a node.
+The result is written to $\mathbf{T}^n$ and passed back to the hydraulic
+property update on the next stationary solve.
+
+\section{Core algorithms and methods}
+
+This section names the principal algorithms used in the dynamic FOM and states
+their role in the simulation. Equational detail appears in
+Section~\ref{sec:math-structure} (mathematical structure); code-oriented
+detail in Section~\ref{sec:numerical-implementation} (numerical implementation).
+The thermal dynamic integrator assumed here is \codesnip{ImplicitUpwind2}.
+
+\subsection{Network and mesh preparation}
+\texttt{StaticData.readData} / \texttt{convertAllData} ingest CSV topology and
+build incidence matrices (\texttt{M\_n}, \texttt{M\_p}, \texttt{M}), pipe
+geometry, pump and outlet index lists, and DN-based insulation tables.
+\texttt{hydraulicMesh.MeshPrep(StaticData)} constructs the cycle-edge matrix
+\texttt{B} and the forest-related operators used to map mesh circulation
+unknowns~\texttt{m\_s} to branch flows~\texttt{m\_i} and to recover nodal
+pressures. \texttt{calcThermalResistanceVertical} sums cylindrical thermal
+resistances (steel, insulation, casing, soil) per pipe and writes the result
+into~\texttt{Ur} for use in simple heat-loss models and related diagnostics.
+
+\subsection{Quasi-dynamic scheduling}
+The driver alternates a \emph{coarse} hydraulic step
+(\texttt{timestepDynamicHydraulic}) with a burst of \emph{fine} thermal steps
+(\texttt{timestepDynamic}) until the dynamic clock spans one stationary
+interval (\texttt{time\_change\_stationary}). Mass flows, pressures, and
+fluid properties are held fixed over that burst; nodal and CV temperatures
+evolve with step \texttt{dynamicTimestep}. Optional warm-up repeats the same
+pattern over backdated wall-clock time to damp start-up transients.
+
+\subsection{Hydraulic solution kernel}
+Each stationary hydraulic solve updates heat demand, closes consumer mass flows
+against temperature differences, and iterates the following loop until
+convergence or an iteration cap:
+\begin{itemize}
+  \item \texttt{calcm\_i}: branch mass flows~\texttt{m\_i} from base flow
+    \texttt{m\_0} and mesh circulations~\texttt{m\_s} via~\texttt{B}.
+  \item \texttt{resistanceMatrix}: velocities $v=\dot m/(\rho A)$, Reynolds
+    number, friction factor \texttt{calcLambda} (default Colebrook--White for
+    turbulent branches, $64/\mathrm{Re}$ clipped for laminar), and resistance
+    vector~\texttt{R} proportional to $\lambda$, geometry, and~$|\dot m|$.
+  \item \texttt{calcF}: mesh potential balance
+    $\mathbf{F}=\mathbf{B}_{\mathrm{pipes}}(\mathbf{R}\odot\mathbf{m}_i)$
+    (pressure drops around cycles).
+  \item \texttt{calcJ}: Jacobian of~$\mathbf{F}$ with respect to
+    circulations (diagonal scaling of pipe columns of~$\mathbf{B}$).
+  \item \texttt{NewtonRaphsonStep}: sparse solve for the Newton correction
+    to~\texttt{m\_s}.
+\end{itemize}
+\texttt{pressureCond} assembles pump and fixed-pressure rows; \texttt{calcp}
+solves for nodal~\texttt{p} from the spanning-tree / forest structure with
+those constraints. \texttt{findPipespg} adds hydrostatic contributions;
+\texttt{calcPower} aggregates pump and network powers. \texttt{waterProperties}
+refreshes nodal viscosity and density (steam table) and pipe-wise averages for
+the next pass.
+
+\subsection{Dynamic thermal pipeline (\codesnip{ImplicitUpwind2})}
+For each fine time level, \codesnip{DynamicTemperature.Timestep} executes a sequence of spatial discretization, advection--loss updates, and nodal mixing. The exact code-level implementation and sequence of these methods are detailed in Section~\ref{sec:timeseries-dynamic-temperature-integration}.
+
+\subsection{Boundary data and demand methods}
+\texttt{updateQ} evaluates time- and weather-dependent heat power at each outlet
+using \texttt{StandardConsumptionProfile} and outdoor-temperature statistics
+(\texttt{T\_mean}, \texttt{T\_mean\_yesterday}). \texttt{calcmfromT} converts
+$Q$ and consumer $\Delta T$ into \texttt{m\_consumer} and supply flow.
+\texttt{LoadMeasValues.updateTout} synchronizes ambient temperature with an
+hourly file; \texttt{SupplyTemperature} and \texttt{loadmat} integrate optional
+plant measurement time series when those modes are enabled.
+
+\section{Numerical implementation of the dynamic FOM}
+\label{sec:numerical-implementation}
+
+\subsection{Software stack and array layout}
+The reference implementation is written in Python. \texttt{StaticData} uses
+\texttt{pandas} to parse semicolon-separated CSV files into \texttt{NumPy}
+arrays. The dynamic simulation engine \texttt{TimeSeries} stores the
+full-order hydraulic--thermal state as \texttt{NumPy} vectors and matrices
+(\texttt{T}, \texttt{p}, \texttt{m\_i}, \texttt{m\_s}, \texttt{W}, pipe-wise
+\texttt{rho}, \texttt{cp}, \texttt{v}, \texttt{Ur}, etc.). Water properties as
+functions of nodal pressure and temperature use the \texttt{XSteam} interface
+(\texttt{pyXSteam}), i.e.\ tabulated/empirical steam-table-style correlations for
+density and viscosity (and related quantities) at each property update.
+\texttt{SciPy}'s sparse linear algebra (\texttt{csc\_matrix},
+\texttt{spsolve}) solves the dense Jacobian system in each hydraulic
+Newton--Raphson step. Optional plotting and CSV export use \texttt{matplotlib} and
+\texttt{pandas} outside the core timestep kernels.
+
+\subsection{Data structures for the dynamic thermal submodel}
+Class \texttt{DynamicTemperature} keeps pipe-resolved temperatures as a Python
+list of length \texttt{nbPipes}, each entry a list of per-CV floats
+\texttt{TPipe[$p$][$i$]}. Auxiliary integer arrays
+\texttt{nbControlVolumes} and float arrays \texttt{ControlLength} are
+\texttt{NumPy} vectors sized by the network. The directed incidence used for
+mixing is the dense matrix \texttt{Se} of shape
+$(N_{\mathrm{nodes}}\times(N_{\mathrm{pipes}}+N_{\mathrm{pumps}}))$, filled by
+indexed assignment in \texttt{buildSE}. Reoriented start/target indices for
+pipes and pumps are stored in one-dimensional \texttt{NumPy} arrays
+\texttt{start} and \texttt{target}. History for BDF2 is kept as two further list
+structures, \texttt{TPipe\_old} and \texttt{TPipe\_older}; after each
+\texttt{calcImplicitUpwind2} call the code deep-copies each pipe list into
+these buffers (\texttt{pipe.copy()}) so that the next step sees distinct
+previous states. The nodal temperature history \texttt{T\_dynamic} is a Python
+list of snapshots (each step appends \texttt{Tk} in \texttt{finishstep}).
+
+\subsection{\codefile{TimeSeries.py} \& \codefile{DynamicTemperature.py} – Quasi-Dynamic Thermal FOM (\codesnip{ImplicitUpwind2})}
+\label{sec:timeseries-dynamic-temperature-integration}
+
+The \codefile{TimeSeries.py} module hosts the full-order simulation engine; when
+\codesnip{TempratureCalculationMode} is \texttt{'dynamic'} and
+\codesnip{TemperatureDynamicMode} is \texttt{'ImplicitUpwind2'}, it delegates
+pipe-resolved thermal evolution to the class \codesnip{DynamicTemperature} in
+\codefile{DynamicTemperature.py}. That class advances control-volume
+temperatures along each pipe with a BDF2/upwind scheme, then mixes enthalpy at
+nodes and applies supply and consumer boundaries, while \emph{StaticData} and the
+live \codesnip{TimeSeries} instance supply topology, flows, fluid properties, and
+ambient data. The description below follows the reference implementation line by
+line so the coupling between the two modules is explicit.
+
+\subsubsection{Construction and shared state}
+In \codesnip{TimeSeries.\_\_init\_\_}, a dynamic thermal run allocates the
+submodule with
+\codesnip{self.DynamicTemperature = DynamicTemperature(ProgramModes)}.
+\codesnip{DynamicTemperature.\_\_init\_\_} stores
+\codesnip{self.ti}${}={}$\codesnip{ProgramModes.dynamicTimestep} (seconds),
+\codesnip{self.delta\_x\_max}${}={}$\codesnip{ProgramModes.delta\_x\_max}
+(metres, maximum axial spacing for CVs), \codesnip{self.step}${}=0$, empty lists
+\codesnip{T\_dynamic} and \codesnip{TPipe}, placeholders \codesnip{TPipe\_old} and
+\codesnip{TPipe\_older} (filled in \codesnip{StartValues}), the integer
+\codesnip{int\_faster}${}=5$ (only the \codesnip{Icking} mode uses this),
+\codesnip{v}${}=[]$, \codesnip{flowtime}${}=0$, and GNN-related fields
+\codesnip{gnn\_predictor}${}=$\texttt{None},
+\codesnip{gnn\_skip\_steps}${}=5$ (inactive unless
+\codesnip{TemperatureDynamicMode}${}=$\texttt{'GNN'}). The submodule does not own a
+copy of the network graph: it reads \emph{StaticData} and updates the passed
+\codesnip{TimeSeries} object (e.g.\ \codesnip{Q\_loss\_Pipe}) as side effects.
+
+\subsubsection{Coarse hydraulic refresh (\codesnip{timestepDynamicHydraulic})}
+On each stationary-interval (coarse) tick, \codesnip{timestepDynamicHydraulic}
+runs, in order: \codesnip{waterProperties}(\emph{StaticData})---which updates
+nodal $\rho$ and $\mu$ via the \texttt{XSteam} (IAPWS-style) interface while
+nodal \codesnip{cp\_Nodes} stay at the initialized constant
+$4190\,\mathrm{J/(kg\,K)}$ because the steam-table $c_p$ update is commented in
+the reference code, so all pipe-, pump-, consumer- and supply-side $c_p$
+averages inherit that value---optional measurement-driven \codesnip{updateQ},
+\codesnip{calcDeltaTdyn} (sets \codesnip{Delta\_T\_consumer} from current
+\codesnip{T} at Vorlauf consumption nodes minus \codesnip{Outlets\_Tref}),
+\codesnip{calcmfromT} (fills \codesnip{m\_consumer} and scalar
+\codesnip{m\_supply}), \codesnip{setL}, \codesnip{calcm0}, \codesnip{calcm\_i},
+then the Newton loop \codesnip{hydraulicPrep}$\to$\codesnip{NewtonRaphsonStep}
+until $\|\codesnip{m\_s}-\codesnip{m\_s\_old}\|_2$ falls below
+\codesnip{accuracy\_factor\_hydraulic} times the number of left edges or 30
+iterations are used. After convergence come \codesnip{pressureCond},
+\codesnip{findPipespg}, \codesnip{calcp}, and \codesnip{calcPower}. Pipe
+velocities \codesnip{v} consumed by \codesnip{DynamicTemperature} are those from
+the last \codesnip{resistanceMatrix} inside \codesnip{hydraulicPrep},
+$v_p=\dot m_p/(\rho_p A_p)$ with $\rho_p$ averaged on nominal endpoints in
+\emph{StaticData}. Unlike \codesnip{timestepStationary}, there is no outer thermal
+\codesnip{j}-loop: hydraulics are solved once per coarse step.
+
+\subsubsection{Fine thermal driver (\codesnip{timestepDynamic})}
+Each call to \codesnip{timestepDynamic}(\emph{StaticData}, \emph{ProgramModes},
+\codesnip{Tsupply}) rebuilds the enthalpy-weight vector
+\begin{equation}
+  \bm{W}
+  = \bigl|\,[\dot m_{\mathrm{pipes}},\dot m_{\mathrm{pumps}},
+  \dot m_{\mathrm{consumer}},\dot m_{\mathrm{supply}}]^{\!\top}\bigr|
+  \odot
+  [c_{p,\mathrm{pipe}},c_{p,\mathrm{pump}},c_{p,\mathrm{consumer}},c_{p,\mathrm{supply}}]^{\!\top},
+\end{equation}
+using \texttt{numpy.concatenate} in the source order (pipes, pumps, consumers,
+supplies), so $\bm{W}$ always matches the latest hydraulic solution before the
+thermal step.
+
+\paragraph{First dynamic call vs.\ subsequent calls.}
+If \codesnip{DynamicTemperature.step}${}>0$, the returned nodal vector is assigned
+to \codesnip{self.T} and \codesnip{datetimeDynamic} advances by
+\codesnip{time\_change\_dynamic} (a \texttt{timedelta} from
+\codesnip{ProgramModes.dynamicTimestep}). If \codesnip{step}${}=0$,
+\codesnip{Timestep} still runs but its return value is discarded and the dynamic
+clock does not advance; after \codesnip{finishstep}, \codesnip{step} becomes~$1$.
+This staging matches Section~\ref{sec:numerical-implementation}: the first pass
+initializes \codesnip{TPipe} and runs \codesnip{calcT}/\codesnip{setTValues} once
+without committing \codesnip{SimEngine.T} or shifting \codesnip{datetimeDynamic}.
+
+\subsubsection{\codesnip{DynamicTemperature.Timestep} for \codesnip{ImplicitUpwind2}}
+When \codesnip{TemperatureDynamicMode} is \texttt{'ImplicitUpwind2'},
+\codesnip{Timestep} always executes
+\codesnip{spanControlVolumes}$\to$\codesnip{buildSE}$\to$ (if
+\codesnip{step}${}=0$ then \codesnip{StartValues} else \codesnip{setFirstControlElement}
+and \codesnip{calcImplicitUpwind2})$\to$\codesnip{calcT}$\to$\codesnip{setTValues}$\to$\codesnip{finishstep}.
+Methods \codesnip{calcImplicitUpwind}, \codesnip{calculatetime},
+\codesnip{calculateTE}, and \codesnip{calcGNN} are not used on this branch.
+
+\paragraph{Control volumes (\codesnip{spanControlVolumes}).}
+For each pipe~$p$, $n_{\mathrm{cv},p}=\lceil \ell_p/\texttt{delta\_x\_max}\rceil+1$
+(at least two points for $\ell_p>0$), stored in \codesnip{nbControlVolumes}, and
+$\Delta x_p=\ell_p/(n_{\mathrm{cv},p}-1)$ in \codesnip{ControlLength}. The list
+\codesnip{x\_physics\_normalized[$p$]} is a \texttt{linspace} on $[0,1]$ for GNN
+interpolation; it is unused in \codesnip{ImplicitUpwind2}.
+
+\paragraph{Flow-oriented incidence (\codesnip{buildSE}).}
+Arrays \codesnip{start} and \codesnip{target} concatenate pipe and pump nominal
+start/target indices from \emph{StaticData}. Where \codesnip{TimeSeries.m\_i}${}<0$
+on a pipe, that pipe's \codesnip{start}/\codesnip{target} pair is swapped so the
+thermal ``start'' is upstream. Pumps are not flipped by this rule unless
+\codesnip{self.change\_direction} is set (populated in \codesnip{Icking}'s
+\codesnip{calculatetime}; typically empty here). Matrix \codesnip{Se} has shape
+$(N_{\mathrm{nodes}}\times(N_{\mathrm{pipes}}+N_{\mathrm{pumps}}))$; for edge
+index~$n$, the entry $\texttt{Se}[\texttt{target}[n],n]$ is set to unity, i.e.\
+column~$n$ marks the head node,
+consistent with Section~\ref{sec:math-structure}.
+
+\paragraph{Initialization (\codesnip{StartValues}).}
+For each pipe~$p$, \texttt{TPipe}[$p$] is a new list of length
+$n_{\mathrm{cv},p}$ with temperatures linearly interpolated between
+\codesnip{TimeSeries.T} at \emph{StaticData}'s \texttt{startnode}[$p$] and
+\texttt{targetnode}[$p$] in \emph{nominal} CSV orientation. Then
+\codesnip{TPipe\_old} and \codesnip{TPipe\_older} are assigned to reference the
+same nested lists as \codesnip{TPipe} until \codesnip{calcImplicitUpwind2}
+performs deep copies.
+
+\paragraph{Inflow boundary CV (\codesnip{setFirstControlElement}).}
+If $v_p\ge 0$, \texttt{TPipe}[$p$][0] is set to \codesnip{TimeSeries.T} at node
+\texttt{start}[$p$]; if $v_p<0$, \texttt{TPipe}[$p$][$N_p-1] receives that
+upstream nodal value. Interior CVs retain the previous substep until
+\codesnip{calcImplicitUpwind2} overwrites them.
+
+\paragraph{\codesnip{calcImplicitUpwind2} with \codesnip{simple}/\texttt{default} loss.}
+If \codesnip{HeatLossMode} is \texttt{'default'} or \texttt{'simple'}, each loop
+iteration sets $\texttt{T\_pipe\_mean}[n]$ to half the sum of \codesnip{T} at
+\emph{StaticData}'s nominal \texttt{startnode}[$n$] and \texttt{targetnode}[$n$],
+and overwrites \codesnip{TimeSeries.Q\_loss\_Pipe} with the element-wise vector
+$\texttt{Pipes\_l}/\texttt{Ur}\odot(\texttt{T\_pipe\_mean}-T_{\mathrm{out}})$;
+when the loop ends, \codesnip{T\_pipe\_mean} is complete and
+\codesnip{Q\_loss\_Pipe} is consistent. The loss coefficient is
+$k_p = 1/(A_p\,\rho_p\,c_{p,p}\,\texttt{Ur}_p)$ with $A_p=\texttt{Pipes\_A}[p]$.
+For $v_p\ge 0$, CV $i=1$ uses first-order space; $i=2,\ldots,N_p-1$ use BDF2 time
+($4T^{n-1}-T^{n-2}$) and second-order upwind in space. For $v_p<0$, the inflow
+boundary is index $N_p-1$, the first interior update is $N_p-2$ with
+$|v_p|$, then indices decrease. After all pipes,
+\texttt{TPipe\_older}$\leftarrow$\texttt{copy}(\texttt{TPipe\_old}) and
+\texttt{TPipe\_old}$\leftarrow$\texttt{copy}(\texttt{TPipe}).
+
+\paragraph{\codesnip{calcImplicitUpwind2} with \codesnip{Norm}/\codesnip{EMCM}.}
+Otherwise $\texttt{T\_pipe\_mean}[p]=\frac12(\texttt{TPipe}[p][0]+\texttt{TPipe}[p][N_p-1])$.
+If \codesnip{HeatLossNextPipe} is \texttt{'No'}, \codesnip{T\_supply\_avg} and
+\codesnip{T\_return\_avg} come from \codesnip{Tk} on \codesnip{supplyNodes} and
+\codesnip{returnNodes}; that \codesnip{Tk} is still the \emph{previous} substep's
+mixed vector (from the last \codesnip{calcT}/\codesnip{setTValues}), because the
+current \codesnip{calcT} has not run. If \codesnip{HeatLossNextPipe} is
+\texttt{'Yes'}, neighbour means use \texttt{T\_pipe\_mean}[\texttt{StaticData.Pipes\_next}].
+Per pipe, \codesnip{heatLossNorm} or \codesnip{heatLossEMCM} on
+\codesnip{TimeSeries} yields loss per metre $\dot q_{\mathrm{loss},p}$; the uniform source is
+$S_p=-\dot q_{\mathrm{loss},p}/(\rho_p c_{p,p} A_p)$ and
+$\texttt{Q\_loss\_Pipe}[p]=\dot q_{\mathrm{loss},p}\,\ell_p$.
+The BDF2/upwind flux form matches Section~\ref{sec:math-structure}. History buffers are shifted
+as in the simple branch.
+
+\paragraph{Nodal mixing (\codesnip{calcT}).}
+Let $E=N_{\mathrm{pipes}}+N_{\mathrm{pumps}}$. For pipes, arriving temperatures
+\texttt{TA}[$p$] are the downstream-most CV if $v_p>0$ and the upstream-most if
+$v_p\le 0$. For pump edges (indices $\texttt{nbPipes},\ldots,E-1$), the corresponding
+components of \texttt{TA} are set from \codesnip{TimeSeries.T} at the upstream
+nodes \texttt{self.start}[$i$]. Then
+$\texttt{numerator}=\texttt{Se}\,(\bm{W}_{1:E}\odot\texttt{TA})$,
+$\texttt{denominator}=\texttt{Se}\,\bm{W}_{1:E}$, zeros in the denominator
+replaced by infinity, and $\texttt{Tk}=\texttt{numerator}/\texttt{denominator}$.
+
+\paragraph{Supply and consumer closure (\codesnip{setTValues}).}
+\codesnip{Tconsumer} starts as \codesnip{StaticData.Outlets\_Tref}. With
+$\bm{W}_{\mathrm{out}}=\texttt{cp\_consumer}\odot\texttt{m\_consumer}$,
+\texttt{safe\_division}${}=\bm{Q}/\bm{W}_{\mathrm{out}}$ (element-wise where
+$\bm{W}_{\mathrm{out}}\neq 0$). A mask selects outlets with
+$\texttt{Tk}[\texttt{vorlauf\_consumptionnode}]-T_{\mathrm{ref}} <
+\texttt{safe\_division}-5\,\mathrm{K}$ (and forces false where
+$\bm{W}_{\mathrm{out}}=0$); at those indices
+$\texttt{Tconsumer}=\texttt{Tk}[\texttt{vorlauf\_consumptionnode}]-\bm{Q}/\bm{W}_{\mathrm{out}}$.
+On first use, \codesnip{Se\_consumer} is built with ones at
+(\texttt{ruecklauf\_consumptionnode}[$n$], $n$). Shared return nodes aggregate
+$(\texttt{Se\_consumer}(\bm{W}_{\mathrm{out}}\odot\texttt{Tconsumer}))/
+(\texttt{Se\_consumer}\bm{W}_{\mathrm{out}})$ with zero denominators mapped to
+infinity. Vorlauf supply nodes receive \codesnip{Tsupply}. Finally
+\texttt{Tk} is overwritten on the concatenation of Vorlauf supply and unique
+R\"ucklauf consumption indices. Non-finite \texttt{Tk} become
+$30\,^{\circ}\mathrm{C}$.
+
+\paragraph{Step completion (\codesnip{finishstep}).}
+Increments \codesnip{step}, appends \codesnip{Tk} to \codesnip{T\_dynamic}, returns
+\codesnip{Tk}. \codesnip{timestepDynamic} assigns that vector to \codesnip{self.T}
+only when it entered with \codesnip{DynamicTemperature.step}${}>0$; after the
+initializing call (\codesnip{step}${}=0$), every call updates \codesnip{self.T} and
+\codesnip{datetimeDynamic}.
+
+\subsubsection{Summary: contrast with stationary coupling in \codefile{TimeSeries.py}}
+\codesnip{timestepStationary} iterates \codesnip{thermicPrep}$\to$\codesnip{buildTemperatureMatrix}$\to$\codesnip{calcT} until nodal temperatures converge. That global sparse thermal assembly is \emph{not} used on the \codesnip{ImplicitUpwind2} path: pipe-resolved \codesnip{TPipe} and the kernels above replace it while hydraulics remain frozen between coarse updates.
+
+\subsection{Boundary data and demand methods}
+\texttt{updateQ} evaluates time- and weather-dependent heat power at each outlet
+using \texttt{StandardConsumptionProfile} and outdoor-temperature statistics
+(\texttt{T\_mean}, \texttt{T\_mean\_yesterday}). \texttt{calcmfromT} converts
+$Q$ and consumer $\Delta T$ into \texttt{m\_consumer} and supply flow.
+\texttt{LoadMeasValues.updateTout} synchronizes ambient temperature with an
+hourly file; \texttt{SupplyTemperature} and \texttt{loadmat} integrate optional
+plant measurement time series when those modes are enabled.
+
+\section{Numerical implementation of the dynamic FOM}
+\label{sec:numerical-implementation}
+
+\paragraph{Software stack and array layout.}
+The reference implementation is written in Python. \texttt{StaticData} uses
+\texttt{pandas} to parse semicolon-separated CSV files into \texttt{NumPy}
+arrays. The dynamic simulation engine \texttt{TimeSeries} stores the
+full-order hydraulic--thermal state as \texttt{NumPy} vectors and matrices
+(\texttt{T}, \texttt{p}, \texttt{m\_i}, \texttt{m\_s}, \texttt{W}, pipe-wise
+\texttt{rho}, \texttt{cp}, \texttt{v}, \texttt{Ur}, etc.). Water properties as
+functions of nodal pressure and temperature use the \texttt{XSteam} interface
+(\texttt{pyXSteam}), i.e.\ tabulated/empirical steam-table-style correlations for
+density and viscosity (and related quantities) at each property update.
+\texttt{SciPy}'s sparse linear algebra (\texttt{csc\_matrix},
+\texttt{spsolve}) solves the dense Jacobian system in each hydraulic
+Newton--Raphson step. Optional plotting and CSV export use \texttt{matplotlib} and
+\texttt{pandas} outside the core timestep kernels.
+
+\paragraph{Data structures for the dynamic thermal submodel.}
+Class \texttt{DynamicTemperature} keeps pipe-resolved temperatures as a Python
+list of length \texttt{nbPipes}, each entry a list of per-CV floats
+\texttt{TPipe[$p$][$i$]}. Auxiliary integer arrays
+\texttt{nbControlVolumes} and float arrays \texttt{ControlLength} are
+\texttt{NumPy} vectors sized by the network. The directed incidence used for
+mixing is the dense matrix \texttt{Se} of shape
+$(N_{\mathrm{nodes}}\times(N_{\mathrm{pipes}}+N_{\mathrm{pumps}}))$, filled by
+indexed assignment in \texttt{buildSE}. Reoriented start/target indices for
+pipes and pumps are stored in one-dimensional \texttt{NumPy} arrays
+\texttt{start} and \texttt{target}. History for BDF2 is kept as two further list
+structures, \texttt{TPipe\_old} and \texttt{TPipe\_older}; after each
+\texttt{calcImplicitUpwind2} call the code deep-copies each pipe list into
+these buffers (\texttt{pipe.copy()}) so that the next step sees distinct
+previous states. The nodal temperature history \texttt{T\_dynamic} is a Python
+list of snapshots (each step appends \texttt{Tk} in \texttt{finishstep}).
+
+\medskip
+\noindent
+This closes the FOM dynamic temperature loop for \texttt{ImplicitUpwind2}: the
+network is a directed graph with supplies and consumers; each pipe holds a
+one-dimensional array of CV temperatures; an implicit BDF2/upwind step updates
+those arrays under the current velocity field; enthalpy-weighted mixing at
+nodes and explicit supply/consumer boundary conditions map the result back to the
+full nodal temperature vector used by the rest of the hydraulic and property
+evaluations.
+
+ 
